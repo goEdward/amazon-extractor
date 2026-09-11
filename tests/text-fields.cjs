@@ -39,6 +39,23 @@ test('unstructured names are not split on highlight-like punctuation', () => {
   assert.equal(extract('<span id="productTitle">Name: bright, compact; 3 pack</span>').itemName, 'Name: bright, compact; 3 pack');
 });
 
+test('extracts the supplied product title differentiators as highlights', () => {
+  const title = fs.readFileSync(path.join(__dirname, 'fixtures/B0CG96MMXQ-title.html'), 'utf8');
+  const result = extract(`<div id="centerCol">${title}<ul id="feature-bullets"><li>Original bullet text</li></ul><div id="newerVersion_feature_div"><div class="dp-title-differentiators">Other product highlight</div></div></div>`);
+  assert.equal(result.itemName, 'Gfilay Animated Climbing Santa Toy with Music and Moving');
+  assert.deepEqual(result.itemHighlights, ['Interactive Plush Santa That Climbs Rope with Flexible Play Modes for Family Holiday Fun and Christmas Tree Display']);
+  assert.deepEqual(result.bullets, ['Original bullet text']);
+  assert.equal(result.error, null);
+});
+
+test('ignores empty or hidden title differentiators without splitting legacy names', () => {
+  for (const differentiator of ['', '<div class="dp-title-differentiators"> </div>', '<div class="dp-title-differentiators" style="display:none">Hidden highlight</div>']) {
+    const result = extract(`<div id="titleSection"><h1><span id="productTitle">Legacy name | original title text</span></h1>${differentiator}</div>`);
+    assert.equal(result.itemName, 'Legacy name | original title text');
+    assert.deepEqual(result.itemHighlights, []);
+  }
+});
+
 test('popup exports separate fields and escapes highlighted content', async () => {
   const dom = new JSDOM(fs.readFileSync(path.join(root, 'popup.html'), 'utf8'), { runScripts: 'outside-only' });
   dom.window.chrome = { runtime: { sendMessage: async () => ({ status: 'idle' }) }, storage: { onChanged: { addListener() {} } } };

@@ -65,6 +65,12 @@
     const isField = (el, key) => ['id', 'data-feature-name', 'data-csa-c-content-id', 'itemprop']
       .some(attr => fieldKey(el.getAttribute(attr)) === key);
     const highlightRoots = fields.filter(el => isField(el, 'itemhighlights') && !isHidden(el));
+    // Amazon renders Item Highlights below the name without a visible field label.
+    const titleSection = titleEl && titleEl.closest('#titleSection');
+    if (titleSection) {
+      highlightRoots.push(...Array.from(titleSection.querySelectorAll('.dp-title-differentiators'))
+        .filter(el => !isHidden(el)));
+    }
     const labelText = el => normalizeText(el.innerText || el.textContent).replace(/[:：]$/, '').toLowerCase();
     const labels = Array.from(scope.querySelectorAll('h2, h3, h4, span, legend'))
       .filter(el => labelText(el) === 'item highlights' && !isHidden(el));

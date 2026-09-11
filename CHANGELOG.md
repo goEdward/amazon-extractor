@@ -1,5 +1,15 @@
 # Local Changes
 
+## 2.0.14 - Extract title differentiators
+
+- Recognize `.dp-title-differentiators` within the current product's `#titleSection` as Item Highlights. The supplied product renders highlights here as plain text, with no Item Highlights label or list.
+- Keep Item Name and original bullets separate, ignore highlights in other product recommendations, and continue omitting empty highlights.
+- Add a title fixture captured from the supplied product and regression coverage for blank/hidden differentiators and legacy titles containing a pipe.
+
+Validation: ran the previous and fixed `content.js` against the live B0CG96MMXQ product DOM in the in-app browser on 2026-09-11. Previous highlights: empty. Fixed highlights: the visible paragraph beginning "Interactive Plush Santa That Climbs Rope". Item Name was correct and all six existing bullet entries were unchanged. All eight regression tests and JavaScript syntax checks passed.
+
+Baseline for rollback: `f4705af`.
+
 ## Omit empty highlights
 
 - Hide the entire Item Highlights section when no nonblank highlights exist.

@@ -1,4 +1,4 @@
-// popup.js — v2.0.13
+// popup.js — v2.0.14
 
 let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
