@@ -10,6 +10,10 @@ let selectedMainIdxs = new Set();
 let selectedAplusIdxs = new Set();
 let currentSubTab = 'main';
 
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 async function sendBackgroundMessage(message) {
   try {
     return await chrome.runtime.sendMessage(message);
@@ -156,7 +160,7 @@ function renderImageGrid(type, urls) {
     selectedSet.add(idx);
 
     tile.innerHTML = `
-      <img src="${url}" loading="lazy" onerror="this.parentElement.style.opacity='0.3'">
+      <img src="${escapeHtml(url)}" loading="lazy" onerror="this.parentElement.style.opacity='0.3'">
       <div class="tile-check">✓</div>
       <div class="tile-idx">${idx + 1}</div>
     `;
@@ -392,16 +396,16 @@ function renderResults(panel, results) {
         <input type="checkbox" class="card-checkbox" ${hasData ? 'checked' : 'disabled'} data-idx="${idx}">
         <div class="card-title">${
           item.error
-            ? `<span style="color:#6b7585;font-size:11px;">${truncate(item.url, 50)}</span>`
-            : (item.title || '<span style="color:#6b7585">标题未获取</span>')
+            ? `<span style="color:#6b7585;font-size:11px;">${escapeHtml(truncate(item.url, 50))}</span>`
+            : (escapeHtml(item.title) || '<span style="color:#6b7585">标题未获取</span>')
         }</div>
-        ${item.asin ? `<span class="card-asin">${item.asin}</span>` : ''}
+        ${item.asin ? `<span class="card-asin">${escapeHtml(item.asin)}</span>` : ''}
         ${hasData && item.bullets.length ? `<button class="toggle-btn" data-idx="${idx}">五点 ▾</button>` : ''}
       </div>
-      ${item.error ? `<div class="card-error">⚠ ${item.error}</div>` : ''}
+      ${item.error ? `<div class="card-error">⚠ ${escapeHtml(item.error)}</div>` : ''}
       ${hasData && item.bullets.length ? `
         <div class="card-bullets" id="${bulletId}">
-          ${item.bullets.slice(0, 8).map(b => `<div class="bullet-item"><span>${b}</span></div>`).join('')}
+          ${item.bullets.slice(0, 8).map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}
         </div>` : ''}
     `;
     if (hasData) card.classList.add('selected');

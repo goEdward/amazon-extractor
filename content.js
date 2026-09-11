@@ -25,7 +25,13 @@
 
   function isValidImageUrl(url) {
     if (!url) return false;
-    return url.includes('media-amazon.com/images') || url.includes('images-amazon.com');
+    try {
+      const u = new URL(url, window.location.href);
+      const h = u.hostname.toLowerCase();
+      return (h === 'm.media-amazon.com' || h.endsWith('.media-amazon.com') ||
+              h === 'images-amazon.com' || h.endsWith('.images-amazon.com')) &&
+             u.pathname.includes('/images/');
+    } catch (_) { return false; }
   }
 
   function dedupe(arr) {

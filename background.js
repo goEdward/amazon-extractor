@@ -399,7 +399,7 @@ function isAmazonProductUrl(url) {
     const u = new URL(url);
     return (
       isAmazonHostname(u.hostname) &&
-      (u.pathname.includes('/dp/') || u.pathname.includes('/gp/product/'))
+      /\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:[/?]|$)/i.test(u.pathname)
     );
   } catch { return false; }
 }
