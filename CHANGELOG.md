@@ -1,5 +1,16 @@
 # Local Changes
 
+## Omit empty highlights
+
+- Hide the entire Item Highlights section when no nonblank highlights exist.
+- Omit empty highlights from structured text, simple text, and JSON exports.
+- Skip empty products in highlights-only output; leave the clipboard unchanged when the output is empty.
+- Retain Item Name and original bullets. Extraction rules are unchanged; the supplied product's actual markup remains unverified.
+
+Validation: popup regression coverage for missing, null, empty, and whitespace-only highlights, mixed exports, and empty clipboard operations.
+
+Baseline for rollback: `88b34d7`.
+
 ## Separate item fields
 
 - Extract and export `itemName` and `itemHighlights` independently; retain original `bullets`.

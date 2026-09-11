@@ -59,3 +59,39 @@ test('popup exports separate fields and escapes highlighted content', async () =
   await Promise.resolve();
   dom.window.close();
 });
+
+test('absent highlights are omitted from cards and every export', async () => {
+  const dom = new JSDOM(fs.readFileSync(path.join(root, 'popup.html'), 'utf8'), { runScripts: 'outside-only' });
+  dom.window.chrome = { runtime: { sendMessage: async () => ({ status: 'idle' }) }, storage: { onChanged: { addListener() {} } } };
+  dom.window.eval(fs.readFileSync(path.join(root, 'popup.js'), 'utf8'));
+  try {
+    for (const itemHighlights of [undefined, null, [], ['', '  ', '\n']]) {
+      const item = { title: 'Legacy name', bullets: ['Original bullet'], itemHighlights };
+      const result = JSON.parse(dom.window.formatOutput([item], 'json'))[0];
+      assert.equal(Object.hasOwn(result, 'itemHighlights'), false);
+      assert.equal(result.itemName, 'Legacy name');
+      for (const format of ['simple', 'structured']) {
+        const text = dom.window.formatOutput([item], format);
+        assert.doesNotMatch(text, /Item Highlights|未获取/);
+        assert.match(text, /Legacy name/);
+        assert.match(text, /Original bullet/);
+      }
+      assert.equal(dom.window.formatOutput([item], 'highlights_only'), '');
+      dom.window.renderResults('url', [item]);
+      const cardText = dom.window.document.querySelector('#results-url').textContent;
+      assert.doesNotMatch(cardText, /Item Highlights|未获取/);
+      assert.match(cardText, /Original bullet/);
+      const withHighlights = { ...item, itemHighlights: ['Visible benefit'] };
+      assert.equal(dom.window.formatOutput([item, withHighlights, item], 'highlights_only'), 'Visible benefit');
+    }
+    let copied = false;
+    Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async () => { copied = true; } } });
+    dom.window.renderResults('scan', [{ title: 'Name', bullets: [], itemHighlights: [] }]);
+    dom.window.document.getElementById('format-select').value = 'highlights_only';
+    dom.window.document.getElementById('copy-btn').click();
+    assert.equal(copied, false);
+    await Promise.resolve();
+  } finally {
+    dom.window.close();
+  }
+});

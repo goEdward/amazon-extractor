@@ -355,6 +355,12 @@ function updateImgBottomBar() {
 }
 
 // ── Text results rendering ────────────────────────────────────────
+function getItemHighlights(item) {
+  return Array.isArray(item.itemHighlights)
+    ? item.itemHighlights.filter(value => typeof value === 'string' && value.trim())
+    : [];
+}
+
 function renderResults(panel, results) {
   textResultsByPanel[panel] = results || [];
   if (currentPanel === panel) allResults = textResultsByPanel[panel];
@@ -390,7 +396,7 @@ function renderResults(panel, results) {
     const card = document.createElement('div');
     card.className = 'product-card' + (item.error ? ' error-card' : '');
     const hasData = !item.error && item.title;
-    const highlights = item.itemHighlights || [];
+    const highlights = getItemHighlights(item);
     const hasDetails = item.bullets.length || highlights.length;
     const bulletId = `bullets-${panel}-${idx}`;
     card.innerHTML = `
@@ -407,8 +413,7 @@ function renderResults(panel, results) {
       ${item.error ? `<div class="card-error">⚠ ${escapeHtml(item.error)}</div>` : ''}
       ${hasData && hasDetails ? `
         <div class="card-bullets" id="${bulletId}">
-          <div>Item Highlights</div>
-          ${highlights.length ? highlights.map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('') : '<div>未获取</div>'}
+          ${highlights.length ? `<div>Item Highlights</div>${highlights.map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}` : ''}
           <div>五点描述</div>
           ${item.bullets.slice(0, 8).map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}
         </div>` : ''}
@@ -451,6 +456,7 @@ document.getElementById('copy-btn').addEventListener('click', async () => {
   if (!items.length) { alert('请至少选择一条商品'); return; }
 
   const text = formatOutput(items, format);
+  if (!text.trim()) return;
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -467,12 +473,20 @@ document.getElementById('copy-btn').addEventListener('click', async () => {
 
 function formatOutput(items, format) {
   if (format === 'json') {
-    return JSON.stringify(items.map(i => ({ asin: i.asin||'', url: i.url||'', itemName: i.itemName || i.title || '', itemHighlights: i.itemHighlights || [], bullets: i.bullets })), null, 2);
+    return JSON.stringify(items.map(i => {
+      const highlights = getItemHighlights(i);
+      return {
+        asin: i.asin || '', url: i.url || '', itemName: i.itemName || i.title || '',
+        ...(highlights.length ? { itemHighlights: highlights } : {}), bullets: i.bullets
+      };
+    }), null, 2);
   }
   if (format === 'simple') {
     return items.map((item, i) => {
-      const lines = [`[产品${i+1}]`, `Item Name: ${item.itemName || item.title}`, 'Item Highlights:',
-        ...(item.itemHighlights || []).map((b, j) => `${j+1}. ${b}`), '五点描述:'];
+      const highlights = getItemHighlights(item);
+      const lines = [`[产品${i+1}]`, `Item Name: ${item.itemName || item.title}`];
+      if (highlights.length) lines.push('Item Highlights:', ...highlights.map((b, j) => `${j+1}. ${b}`));
+      lines.push('五点描述:');
       item.bullets.forEach((b, j) => lines.push(`${j+1}. ${b}`));
       return lines.join('\n');
     }).join('\n\n---\n\n');
@@ -481,7 +495,7 @@ function formatOutput(items, format) {
     return items.map((item, i) => `${i+1}. ${item.itemName || item.title}`).join('\n');
   }
   if (format === 'highlights_only') {
-    return items.map(item => (item.itemHighlights || []).join('\n')).join('\n\n');
+    return items.map(item => getItemHighlights(item).join('\n')).filter(Boolean).join('\n\n');
   }
   if (format === 'bullets_only') {
     return items.map((item, i) => {
@@ -496,8 +510,9 @@ function formatOutput(items, format) {
     const bullets = item.bullets.length
       ? item.bullets.map((b, j) => `  ${j+1}. ${b}`).join('\n')
       : '  （五点描述未获取）';
-    const highlights = (item.itemHighlights || []).map((b, j) => `  ${j+1}. ${b}`).join('\n') || '  （未获取）';
-    return `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}\n**Item Name:** ${item.itemName || item.title}\n**Item Highlights:**\n${highlights}\n**五点描述：**\n${bullets}`;
+    const highlights = getItemHighlights(item).map((b, j) => `  ${j+1}. ${b}`).join('\n');
+    const highlightSection = highlights ? `\n**Item Highlights:**\n${highlights}` : '';
+    return `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}\n**Item Name:** ${item.itemName || item.title}${highlightSection}\n**五点描述：**\n${bullets}`;
   }).join('\n\n');
 }
 
