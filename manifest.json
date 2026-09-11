@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "Amazon 内容提取器",
+  "version": "2.0.13",
+  "description": "批量提取亚马逊商品标题、五点描述、主图副图及A+图片",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "clipboardWrite",
+    "downloads",
+    "storage"
+  ],
+  "host_permissions": [
+    "*://*.amazon.com/*",
+    "*://*.amazon.de/*",
+    "*://*.amazon.co.uk/*",
+    "*://*.amazon.co.jp/*",
+    "*://*.amazon.fr/*",
+    "*://*.amazon.it/*",
+    "*://*.amazon.es/*",
+    "*://*.amazon.ca/*",
+    "*://*.amazon.com.mx/*",
+    "*://*.amazon.com.au/*",
+    "*://*.amazon.nl/*",
+    "*://*.amazon.se/*",
+    "*://*.amazon.pl/*",
+    "*://*.amazon.sg/*",
+    "*://*.amazon.ae/*",
+    "*://*.amazon.in/*",
+    "*://*.amazon.com.be/*",
+    "*://*.amazon.com.br/*",
+    "*://*.amazon.com.tr/*",
+    "*://*.amazon.co.za/*",
+    "*://*.amazon.eg/*",
+    "*://*.amazon.ie/*",
+    "*://*.amazon.sa/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Amazon 提取器"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
