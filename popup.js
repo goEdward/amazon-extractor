@@ -1,4 +1,4 @@
-// popup.js — v2.0.15
+// popup.js — v2.0.16
 
 let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
@@ -490,6 +490,17 @@ function formatOutput(items, format) {
       item.bullets.forEach((b, j) => lines.push(`${j+1}. ${b}`));
       return lines.join('\n');
     }).join('\n\n---\n\n');
+  }
+  if (format === 'title_highlights') {
+    return items.map((item, i) => {
+      const sections = [
+        `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}`,
+        `**Item Name:** ${item.itemName || item.title}`
+      ];
+      const highlights = getItemHighlights(item);
+      if (highlights.length) sections.push('**Item Highlights:**', ...highlights);
+      return sections.join('\n\n');
+    }).join('\n\n');
   }
   if (format === 'title_only') {
     return items.map((item, i) => `${i+1}. ${item.itemName || item.title}`).join('\n');

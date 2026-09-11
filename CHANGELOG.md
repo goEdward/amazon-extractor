@@ -1,5 +1,15 @@
 # Local Changes
 
+## 2.0.16 - Copy names and highlights together
+
+- Add a 标题 + 亮点 copy option for selected products, with separate Item Name and unnumbered Item Highlights paragraphs.
+- Exclude original bullets in this format and omit Item Highlights when empty.
+- Keep product boundaries and ASIN labels for batch copying.
+
+Validation: all nine existing regression tests passed; a DOM-based copy-button check verified selected-product copying, legacy titles, unnumbered highlights, omitted empty highlights, and exclusion of bullets. JavaScript syntax and whitespace checks passed.
+
+Baseline for rollback: `4a96c79`.
+
 ## 2.0.15 - Separate highlights from numbered bullets
 
 - Output Item Highlights as unnumbered paragraphs in structured and simple exports.
