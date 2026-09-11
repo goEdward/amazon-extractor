@@ -1,0 +1,10 @@
+{
+  "name": "amazon-extractor-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "30.0.1"
+  }
+}

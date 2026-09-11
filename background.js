@@ -279,6 +279,7 @@ async function extractOpenTabTextFast(tab) {
 
 function needsTextRetry(data) {
   if (!data) return true;
+  if (data.itemName && data.itemHighlights && data.itemHighlights.length) return false;
   if (data.error && !data.title && (!data.bullets || data.bullets.length === 0)) return true;
   return !data.bullets || data.bullets.length === 0;
 }
@@ -288,7 +289,9 @@ function normalizeOpenTabResult(data, tab) {
   return {
     ...result,
     url: result.url || tab.url || '',
-    title: result.title || tab.title || '未命名商品',
+    title: result.itemName || result.title || '',
+    itemName: result.itemName || result.title || '',
+    itemHighlights: Array.isArray(result.itemHighlights) ? result.itemHighlights : [],
     bullets: Array.isArray(result.bullets) ? result.bullets : [],
     source: 'open_tab',
     tabTitle: tab.title || ''

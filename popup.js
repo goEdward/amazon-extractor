@@ -390,6 +390,8 @@ function renderResults(panel, results) {
     const card = document.createElement('div');
     card.className = 'product-card' + (item.error ? ' error-card' : '');
     const hasData = !item.error && item.title;
+    const highlights = item.itemHighlights || [];
+    const hasDetails = item.bullets.length || highlights.length;
     const bulletId = `bullets-${panel}-${idx}`;
     card.innerHTML = `
       <div class="card-header">
@@ -397,14 +399,17 @@ function renderResults(panel, results) {
         <div class="card-title">${
           item.error
             ? `<span style="color:#6b7585;font-size:11px;">${escapeHtml(truncate(item.url, 50))}</span>`
-            : (escapeHtml(item.title) || '<span style="color:#6b7585">标题未获取</span>')
+            : (`Item Name: ${escapeHtml(item.itemName || item.title)}`)
         }</div>
         ${item.asin ? `<span class="card-asin">${escapeHtml(item.asin)}</span>` : ''}
-        ${hasData && item.bullets.length ? `<button class="toggle-btn" data-idx="${idx}">五点 ▾</button>` : ''}
+        ${hasData && hasDetails ? `<button class="toggle-btn" data-idx="${idx}">详情 ▾</button>` : ''}
       </div>
       ${item.error ? `<div class="card-error">⚠ ${escapeHtml(item.error)}</div>` : ''}
-      ${hasData && item.bullets.length ? `
+      ${hasData && hasDetails ? `
         <div class="card-bullets" id="${bulletId}">
+          <div>Item Highlights</div>
+          ${highlights.length ? highlights.map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('') : '<div>未获取</div>'}
+          <div>五点描述</div>
           ${item.bullets.slice(0, 8).map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}
         </div>` : ''}
     `;
@@ -416,7 +421,7 @@ function renderResults(panel, results) {
         e.stopPropagation();
         const bw = document.getElementById(bulletId);
         const open = bw.classList.toggle('open');
-        toggleBtn.textContent = open ? '五点 ▴' : '五点 ▾';
+        toggleBtn.textContent = open ? '详情 ▴' : '详情 ▾';
         if (open) {
           requestAnimationFrame(() => {
             bw.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -462,17 +467,21 @@ document.getElementById('copy-btn').addEventListener('click', async () => {
 
 function formatOutput(items, format) {
   if (format === 'json') {
-    return JSON.stringify(items.map(i => ({ asin: i.asin||'', url: i.url||'', title: i.title, bullets: i.bullets })), null, 2);
+    return JSON.stringify(items.map(i => ({ asin: i.asin||'', url: i.url||'', itemName: i.itemName || i.title || '', itemHighlights: i.itemHighlights || [], bullets: i.bullets })), null, 2);
   }
   if (format === 'simple') {
     return items.map((item, i) => {
-      const lines = [`[产品${i+1}] ${item.title}`];
+      const lines = [`[产品${i+1}]`, `Item Name: ${item.itemName || item.title}`, 'Item Highlights:',
+        ...(item.itemHighlights || []).map((b, j) => `${j+1}. ${b}`), '五点描述:'];
       item.bullets.forEach((b, j) => lines.push(`${j+1}. ${b}`));
       return lines.join('\n');
     }).join('\n\n---\n\n');
   }
   if (format === 'title_only') {
-    return items.map((item, i) => `${i+1}. ${item.title}`).join('\n');
+    return items.map((item, i) => `${i+1}. ${item.itemName || item.title}`).join('\n');
+  }
+  if (format === 'highlights_only') {
+    return items.map(item => (item.itemHighlights || []).join('\n')).join('\n\n');
   }
   if (format === 'bullets_only') {
     return items.map((item, i) => {
@@ -487,7 +496,8 @@ function formatOutput(items, format) {
     const bullets = item.bullets.length
       ? item.bullets.map((b, j) => `  ${j+1}. ${b}`).join('\n')
       : '  （五点描述未获取）';
-    return `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}\n**标题：** ${item.title}\n**五点描述：**\n${bullets}`;
+    const highlights = (item.itemHighlights || []).map((b, j) => `  ${j+1}. ${b}`).join('\n') || '  （未获取）';
+    return `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}\n**Item Name:** ${item.itemName || item.title}\n**Item Highlights:**\n${highlights}\n**五点描述：**\n${bullets}`;
   }).join('\n\n');
 }
 

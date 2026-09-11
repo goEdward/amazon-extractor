@@ -57,13 +57,62 @@
 
   // ── Text extraction ──────────────────────────────────────────────
 
+  function extractNameAndHighlights(titleEl) {
+    const scope = document.querySelector('#centerCol') || document.querySelector('#dp') || document;
+    const fieldSelector = '[id], [data-feature-name], [data-csa-c-content-id], [itemprop]';
+    const fields = Array.from(scope.querySelectorAll(fieldSelector));
+    const fieldKey = value => (value || '').toLowerCase().replace(/[^a-z]/g, '').replace(/featurediv$/, '');
+    const isField = (el, key) => ['id', 'data-feature-name', 'data-csa-c-content-id', 'itemprop']
+      .some(attr => fieldKey(el.getAttribute(attr)) === key);
+    const highlightRoots = fields.filter(el => isField(el, 'itemhighlights') && !isHidden(el));
+    const labelText = el => normalizeText(el.innerText || el.textContent).replace(/[:：]$/, '').toLowerCase();
+    const labels = Array.from(scope.querySelectorAll('h2, h3, h4, span, legend'))
+      .filter(el => labelText(el) === 'item highlights' && !isHidden(el));
+    // Only use a list directly associated with the field label, never a broad ancestor.
+    for (const label of labels) {
+      const next = label.nextElementSibling || (label.parentElement && label.parentElement.nextElementSibling);
+      if (next && next.matches('ul, ol') && !isHidden(next)) highlightRoots.push(next);
+    }
+    const roots = dedupe(highlightRoots);
+    const read = el => normalizeText(el.innerText || el.textContent);
+    const itemHighlights = dedupe(roots.flatMap(root => {
+      const items = Array.from(root.querySelectorAll('li')).filter(el => !el.querySelector('li') && !isHidden(el));
+      if (items.length) return items.map(read).filter(Boolean);
+      const copy = root.cloneNode(true);
+      copy.querySelectorAll('h2, h3, h4, span, legend').forEach(el => {
+        if (labelText(el) === 'item highlights') el.remove();
+      });
+      const value = normalizeText(copy.textContent);
+      return value && value.toLowerCase() !== 'item highlights' ? [value] : [];
+    }));
+    const nameEl = fields.find(el => isField(el, 'itemname') && !isHidden(el)) || titleEl;
+    let itemName = '';
+    if (nameEl) {
+      if (roots.some(root => nameEl.contains(root))) {
+        const copy = nameEl.cloneNode(true);
+        const originalNodes = Array.from(nameEl.querySelectorAll('*'));
+        const copiedNodes = Array.from(copy.querySelectorAll('*'));
+        originalNodes.forEach((el, index) => {
+          if (roots.includes(el) || labels.includes(el) || isHidden(el)) copiedNodes[index].remove();
+        });
+        itemName = normalizeText(copy.textContent);
+      } else {
+        itemName = read(nameEl);
+      }
+    }
+    return { itemName, itemHighlights, highlightRoots: roots };
+  }
+
   function extractTextData() {
-    const result = { url: window.location.href, title: '', bullets: [], asin: getAsin(), error: null };
+    const result = { url: window.location.href, title: '', itemName: '', itemHighlights: [], bullets: [], asin: getAsin(), error: null };
     try {
       const titleEl = document.querySelector('#productTitle') ||
                       document.querySelector('h1.a-size-large') ||
                       document.querySelector('span[id*="title"]');
-      if (titleEl) result.title = titleEl.innerText.trim();
+      const fields = extractNameAndHighlights(titleEl);
+      result.itemName = fields.itemName;
+      result.itemHighlights = fields.itemHighlights;
+      result.title = result.itemName;
 
       const JUNK = [
         'Make sure this fits', 'make sure this fits',
@@ -80,6 +129,7 @@
       const collectBullets = root => {
         if (!root || isHidden(root)) return [];
         const items = Array.from(root.querySelectorAll('li .a-list-item, li'))
+          .filter(el => !fields.highlightRoots.some(highlights => highlights.contains(el)))
           .filter(el => el.tagName.toLowerCase() !== 'li' || !el.querySelector('.a-list-item'))
           .map(el => normalizeText(el.innerText || el.textContent))
           .filter(t => !isBulletJunk(t));

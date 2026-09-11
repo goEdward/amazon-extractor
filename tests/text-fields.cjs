@@ -1,0 +1,61 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const root = path.join(__dirname, '..');
+
+function extract(html) {
+  const dom = new JSDOM(html, { url: 'https://www.amazon.com/dp/B0CG96MMXQ', runScripts: 'outside-only' });
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'offsetParent', { get() { return this.style.display === 'none' ? null : this.parentElement; } });
+  const result = JSON.parse(JSON.stringify(dom.window.eval(fs.readFileSync(path.join(root, 'content.js'), 'utf8'))));
+  dom.window.close();
+  return result;
+}
+
+test('legacy long names stay intact and bullets remain separate', () => {
+  const name = 'Brand, Product: ' + 'Long descriptive title with punctuation, '.repeat(8);
+  const result = extract(`<span id="productTitle">${name}</span><ul id="feature-bullets"><li>Original feature description</li></ul>`);
+  assert.equal(result.itemName, name.trim());
+  assert.deepEqual(result.itemHighlights, []);
+  assert.deepEqual(result.bullets, ['Original feature description']);
+});
+
+test('explicit highlights nested in the title are excluded from name and bullets', () => {
+  const result = extract('<div id="productTitle">Short name<div id="itemHighlights"><h2>Item Highlights</h2><ul><li>First highlight</li><li>Second highlight</li></ul></div></div><ul id="feature-bullets"><li>Original bullet text</li></ul>');
+  assert.equal(result.itemName, 'Short name');
+  assert.deepEqual(result.itemHighlights, ['First highlight', 'Second highlight']);
+  assert.deepEqual(result.bullets, ['Original bullet text']);
+});
+
+test('label-associated highlights are not classified as feature bullets', () => {
+  const result = extract('<span id="productTitle">Short name</span><div id="feature-bullets"><h2>Item Highlights</h2><ul><li>Compact benefit</li></ul></div>');
+  assert.deepEqual(result.itemHighlights, ['Compact benefit']);
+  assert.deepEqual(result.bullets, []);
+});
+
+test('unstructured names are not split on highlight-like punctuation', () => {
+  assert.equal(extract('<span id="productTitle">Name: bright, compact; 3 pack</span>').itemName, 'Name: bright, compact; 3 pack');
+});
+
+test('popup exports separate fields and escapes highlighted content', async () => {
+  const dom = new JSDOM(fs.readFileSync(path.join(root, 'popup.html'), 'utf8'), { runScripts: 'outside-only' });
+  dom.window.chrome = { runtime: { sendMessage: async () => ({ status: 'idle' }) }, storage: { onChanged: { addListener() {} } } };
+  dom.window.eval(fs.readFileSync(path.join(root, 'popup.js'), 'utf8'));
+  const item = { title: 'Name', itemName: 'Name', itemHighlights: ['<img src=x>'], bullets: ['Original bullet'] };
+  const result = JSON.parse(dom.window.formatOutput([item], 'json'))[0];
+  assert.equal(result.itemName, 'Name');
+  assert.deepEqual(result.itemHighlights, ['<img src=x>']);
+  assert.deepEqual(result.bullets, ['Original bullet']);
+  for (const format of ['simple', 'structured']) {
+    const text = dom.window.formatOutput([item], format);
+    assert.match(text, /Item Name/);
+    assert.match(text, /Item Highlights/);
+    assert.match(text, /Original bullet/);
+  }
+  dom.window.renderResults('url', [item]);
+  assert.equal(dom.window.document.querySelector('#results-url img'), null);
+  await Promise.resolve();
+  dom.window.close();
+});
