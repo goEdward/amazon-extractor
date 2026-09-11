@@ -1,4 +1,4 @@
-// popup.js — v2.0.14
+// popup.js — v2.0.15
 
 let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
@@ -413,8 +413,8 @@ function renderResults(panel, results) {
       ${item.error ? `<div class="card-error">⚠ ${escapeHtml(item.error)}</div>` : ''}
       ${hasData && hasDetails ? `
         <div class="card-bullets" id="${bulletId}">
-          ${highlights.length ? `<div>Item Highlights</div>${highlights.map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}` : ''}
-          <div>五点描述</div>
+          ${highlights.length ? `<div class="detail-label">Item Highlights</div>${highlights.map(b => `<p class="item-highlight">${escapeHtml(b)}</p>`).join('')}` : ''}
+          <div class="detail-label">五点描述</div>
           ${item.bullets.slice(0, 8).map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}
         </div>` : ''}
     `;
@@ -485,8 +485,8 @@ function formatOutput(items, format) {
     return items.map((item, i) => {
       const highlights = getItemHighlights(item);
       const lines = [`[产品${i+1}]`, `Item Name: ${item.itemName || item.title}`];
-      if (highlights.length) lines.push('Item Highlights:', ...highlights.map((b, j) => `${j+1}. ${b}`));
-      lines.push('五点描述:');
+      if (highlights.length) lines.push('', 'Item Highlights:', '', highlights.join('\n\n'));
+      lines.push('', '五点描述:', '');
       item.bullets.forEach((b, j) => lines.push(`${j+1}. ${b}`));
       return lines.join('\n');
     }).join('\n\n---\n\n');
@@ -508,11 +508,11 @@ function formatOutput(items, format) {
   const header = `以下是 ${items.length} 款竞品的标题和卖点，请分析并参考：\n\n`;
   return header + items.map((item, i) => {
     const bullets = item.bullets.length
-      ? item.bullets.map((b, j) => `  ${j+1}. ${b}`).join('\n')
-      : '  （五点描述未获取）';
-    const highlights = getItemHighlights(item).map((b, j) => `  ${j+1}. ${b}`).join('\n');
-    const highlightSection = highlights ? `\n**Item Highlights:**\n${highlights}` : '';
-    return `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}\n**Item Name:** ${item.itemName || item.title}${highlightSection}\n**五点描述：**\n${bullets}`;
+      ? item.bullets.map((b, j) => `${j+1}. ${b}`).join('\n')
+      : '（五点描述未获取）';
+    const highlights = getItemHighlights(item).join('\n\n');
+    const highlightSection = highlights ? `\n\n**Item Highlights:**\n\n${highlights}` : '';
+    return `## 产品${i+1}${item.asin ? ` [ASIN: ${item.asin}]` : ''}\n\n**Item Name:** ${item.itemName || item.title}${highlightSection}\n\n**五点描述：**\n\n${bullets}`;
   }).join('\n\n');
 }
 

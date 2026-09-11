@@ -1,5 +1,16 @@
 # Local Changes
 
+## 2.0.15 - Separate highlights from numbered bullets
+
+- Output Item Highlights as unnumbered paragraphs in structured and simple exports.
+- Add blank lines between fields and before the bullet list so Markdown does not merge highlights and bullets into one numbered list.
+- Display highlights as plain paragraphs in the popup, separated from the bullet section.
+- Keep empty highlights omitted and preserve extraction and JSON field values.
+
+Validation: reproduced the merged-list failure with markdown-it, then verified rendered paragraphs, separate numbered lists starting at 1 for each product, and the popup's highlight/bullet separation. All nine regression tests passed.
+
+Baseline for rollback: `bb98edb`.
+
 ## 2.0.14 - Extract title differentiators
 
 - Recognize `.dp-title-differentiators` within the current product's `#titleSection` as Item Highlights. The supplied product renders highlights here as plain text, with no Item Highlights label or list.

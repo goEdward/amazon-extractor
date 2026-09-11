@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const markdown = require('markdown-it')();
 const root = path.join(__dirname, '..');
 
 function extract(html) {
@@ -107,6 +108,42 @@ test('absent highlights are omitted from cards and every export', async () => {
     dom.window.document.getElementById('format-select').value = 'highlights_only';
     dom.window.document.getElementById('copy-btn').click();
     assert.equal(copied, false);
+    await Promise.resolve();
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('highlights render as paragraphs and each product has its own bullet list', async () => {
+  const dom = new JSDOM(fs.readFileSync(path.join(root, 'popup.html'), 'utf8'), { runScripts: 'outside-only' });
+  dom.window.chrome = { runtime: { sendMessage: async () => ({ status: 'idle' }) }, storage: { onChanged: { addListener() {} } } };
+  dom.window.eval(fs.readFileSync(path.join(root, 'popup.js'), 'utf8'));
+  const title = fs.readFileSync(path.join(__dirname, 'fixtures/B0CG96MMXQ-title.html'), 'utf8');
+  const item = { ...extract(title), bullets: ['Plush and Plastic', 'Interactive Climbing Santa Toy: Original feature text'] };
+  try {
+    for (const format of ['structured', 'simple']) {
+      const text = dom.window.formatOutput([item, item], format);
+      const rendered = new JSDOM(markdown.render(text));
+      try {
+        const document = rendered.window.document;
+        const lists = Array.from(document.querySelectorAll('ol'));
+        assert.equal(lists.length, 2);
+        for (const list of lists) {
+          assert.equal(list.getAttribute('start') || '1', '1');
+          assert.deepEqual(Array.from(list.querySelectorAll('li'), li => li.textContent.trim()), item.bullets);
+          assert.doesNotMatch(list.textContent, /Item Highlights|五点描述/);
+        }
+        const highlights = Array.from(document.querySelectorAll('p')).filter(p => p.textContent === item.itemHighlights[0]);
+        assert.equal(highlights.length, 2);
+        highlights.forEach(p => assert.equal(p.closest('li'), null));
+      } finally {
+        rendered.window.close();
+      }
+    }
+    dom.window.renderResults('url', [item]);
+    const card = dom.window.document.querySelector('#results-url .product-card');
+    assert.deepEqual(Array.from(card.querySelectorAll('.bullet-item'), el => el.textContent), item.bullets);
+    assert.equal(card.querySelector('.item-highlight').textContent, item.itemHighlights[0]);
     await Promise.resolve();
   } finally {
     dom.window.close();
