@@ -1,0 +1,306 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { JSDOM } = require('jsdom');
+
+const root = path.join(__dirname, '..');
+
+function extractSearch(html, url = 'https://amazon.com/s?k=christmas+decorations') {
+  const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', {
+    get() { return this.textContent; }
+  });
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'offsetParent', {
+    get() { return this.style.display === 'none' ? null : this.parentElement; }
+  });
+  dom.window.__amazonExtractMode = 'search';
+  const result = JSON.parse(JSON.stringify(dom.window.eval(fs.readFileSync(path.join(root, 'content.js'), 'utf8'))));
+  dom.window.close();
+  return result;
+}
+
+function loadBackgroundWithMockChrome(mockTabs, extractedByTabId = {}) {
+  const storageData = {};
+  const injectedCalls = [];
+  const chrome = {
+    runtime: {
+      onMessage: { addListener() {} }
+    },
+    storage: {
+      local: {
+        async get(key) {
+          return { [key]: storageData[key] };
+        },
+        async set(obj) {
+          Object.assign(storageData, obj);
+        }
+      }
+    },
+    tabs: {
+      async query(queryInfo = {}) {
+        if (queryInfo.active) {
+          return mockTabs.filter(t => t.active);
+        }
+        return mockTabs;
+      },
+      async get(tabId) {
+        const found = mockTabs.find(t => t.id === tabId);
+        if (!found) throw new Error('Tab not found');
+        return found;
+      }
+    },
+    scripting: {
+      async executeScript({ target, func, args, files }) {
+        if (func) {
+          injectedCalls.push({ tabId: target.tabId, mode: args && args[0] });
+          return [{ result: null }];
+        }
+        if (files && files.includes('content.js')) {
+          return [{ result: extractedByTabId[target.tabId] || { error: 'no mock' } }];
+        }
+        return [{ result: null }];
+      }
+    }
+  };
+
+  const context = vm.createContext({
+    chrome,
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Set,
+    Array,
+    Number,
+    Boolean,
+    String,
+    Date
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, 'background.js'), 'utf8'), context);
+  return { context, injectedCalls, storageData };
+}
+
+test('extracts 2026 search results with differentiators, sponsored ads, and ignores badge/brand h2 and non-result widgets', () => {
+  const html = `
+    <div class="s-main-slot">
+      <!-- Non-result widget with data-asin should be ignored -->
+      <div class="s-widget" data-asin="B000WIDGET"><h2>Carousel Widget</h2></div>
+
+      <!-- Sponsored card (2026 layout) -->
+      <div data-component-type="s-search-result" data-asin="B0CJ92K2MJ">
+        <div data-cy="title-recipe">
+          <div class="a-row a-spacing-micro"><span>Sponsored</span></div>
+          <a href="/sspa/click?url=%2FSuccwoah%2Fdp%2FB0CJ92K2MJ%2Fref%3Dsr_1_1">
+            <h2 aria-label="Sponsored Ad - 100 Pcs Felt Christmas Stockings Bulk 8 Inch">
+              <span>100 Pcs Felt Christmas Stockings Bulk 8 Inch</span>
+            </h2>
+          </a>
+        </div>
+      </div>
+
+      <!-- Organic card with 2026 title-differentiators + sustainability h2 trap -->
+      <div data-component-type="s-search-result" data-asin="B07HHBQJGJ">
+        <div data-cy="title-recipe">
+          <div class="a-row a-size-base a-color-secondary"><h2>LUDILO</h2></div>
+          <a href="/LUDILO-Christmas-Snowflakes/dp/B07HHBQJGJ/ref=sr_1_5">
+            <h2 aria-label="LUDILO 135Pcs Christmas Decorations Window Clings">
+              <span>LUDILO 135Pcs Christmas Decorations Window Clings</span>
+            </h2>
+          </a>
+          <div class="a-row">
+            <span class="title-differentiators">Static Window Stickers for Christmas Window Decorations</span>
+          </div>
+        </div>
+        <h2 class="a-spacing-none a-size-medium a-text-bold">Global Recycled Standard</h2>
+      </div>
+
+      <!-- Legacy layout card (h2 > a > span) -->
+      <div data-component-type="s-search-result" data-asin="B0D9W8WHXW">
+        <div class="s-title-instructions-style">
+          <h2>
+            <a href="/GoGnome-Snowman/dp/B0D9W8WHXW/ref=sr_1_6">
+              <span>Duo 5'' Resin Snowman Figurines</span>
+            </a>
+          </h2>
+        </div>
+      </div>
+
+      <!-- Hidden card should be skipped -->
+      <div data-component-type="s-search-result" data-asin="B000HIDDEN" style="display:none">
+        <div data-cy="title-recipe"><a href="/dp/B000HIDDEN"><h2>Hidden Item</h2></a></div>
+      </div>
+    </div>
+  `;
+
+  const result = extractSearch(html, 'https://amazon.com/s?k=christmas+decorations&page=2');
+  assert.equal(result.error, null);
+  assert.equal(result.query, 'christmas decorations');
+  assert.equal(result.page, 2);
+  assert.equal(result.items.length, 3);
+
+  assert.deepEqual(result.items[0], {
+    position: 1,
+    asin: 'B0CJ92K2MJ',
+    title: '100 Pcs Felt Christmas Stockings Bulk 8 Inch',
+    itemHighlights: [],
+    isSponsored: true,
+    url: 'https://amazon.com/dp/B0CJ92K2MJ'
+  });
+
+  assert.deepEqual(result.items[1], {
+    position: 2,
+    asin: 'B07HHBQJGJ',
+    title: 'LUDILO 135Pcs Christmas Decorations Window Clings',
+    itemHighlights: ['Static Window Stickers for Christmas Window Decorations'],
+    isSponsored: false,
+    url: 'https://amazon.com/dp/B07HHBQJGJ'
+  });
+
+  assert.deepEqual(result.items[2], {
+    position: 3,
+    asin: 'B0D9W8WHXW',
+    title: "Duo 5'' Resin Snowman Figurines",
+    itemHighlights: [],
+    isSponsored: false,
+    url: 'https://amazon.com/dp/B0D9W8WHXW'
+  });
+});
+
+test('URL classification separates search pages from product pages and default scan ignores search pages', async () => {
+  const mockTabs = [
+    { id: 1, url: 'https://www.amazon.com/dp/B0CG96MMXQ', title: 'Product Page', status: 'complete', active: false },
+    { id: 2, url: 'https://amazon.com/s?k=christmas+decorations', title: 'Amazon.com : christmas decorations', status: 'complete', active: true },
+    { id: 3, url: 'https://www.amazon.de/s?k=weihnachtsdeko&page=2', title: 'Amazon.de : weihnachtsdeko', status: 'complete', discarded: true, active: false },
+    { id: 4, url: 'https://evil-amazon.com/s?k=christmas+decorations', title: 'Fake', status: 'complete', active: false }
+  ];
+
+  const { context, injectedCalls } = loadBackgroundWithMockChrome(mockTabs, {
+    1: { asin: 'B0CG96MMXQ', itemName: 'Climbing Santa', itemHighlights: ['Climbs rope'], bullets: ['Bullet 1'] },
+    2: {
+      url: 'https://amazon.com/s?k=christmas+decorations',
+      query: 'christmas decorations',
+      page: 1,
+      items: [{ position: 1, asin: 'B07HHBQJGJ', title: 'Window Clings', itemHighlights: [], isSponsored: false, url: 'https://amazon.com/dp/B07HHBQJGJ' }]
+    }
+  });
+
+  assert.equal(context.isAmazonProductUrl('https://amazon.com/s?k=christmas+decorations'), false);
+  assert.equal(context.isAmazonProductUrl('https://www.amazon.com/dp/B0CG96MMXQ'), true);
+  assert.equal(context.isAmazonSearchUrl('https://amazon.com/s?k=christmas+decorations'), true);
+  assert.equal(context.isAmazonSearchUrl('https://www.amazon.de/s/ref=sr_pg_2?k=test'), true);
+  assert.equal(context.isAmazonSearchUrl('https://www.amazon.co.jp/gp/search?k=test'), true);
+  assert.equal(context.isAmazonSearchUrl('https://www.amazon.com/dp/B0CG96MMXQ'), false);
+  assert.equal(context.isAmazonSearchUrl('https://evil-amazon.com/s?k=test'), false);
+
+  // Default open-tabs product scan MUST NOT touch search tabs
+  const productResults = await context.runOpenTabsScanJob();
+  assert.equal(productResults.length, 1);
+  assert.equal(productResults[0].asin, 'B0CG96MMXQ');
+  assert.deepEqual(injectedCalls, [{ tabId: 1, mode: 'text' }]);
+
+  // Listing open search tabs puts active first and marks discarded tab not ready
+  const listed = await context.listOpenSearchTabs();
+  assert.equal(listed.tabs.length, 2);
+  assert.equal(listed.tabs[0].id, 2);
+  assert.equal(listed.tabs[0].active, true);
+  assert.equal(listed.tabs[0].ready, true);
+  assert.equal(listed.tabs[0].query, 'christmas decorations');
+  assert.equal(listed.tabs[1].id, 3);
+  assert.equal(listed.tabs[1].ready, false);
+
+  // Manual search scan scans ONLY the explicitly selected tab IDs
+  const scanState = await context.scanSearchTabs([2, 3]);
+  assert.equal(scanState.status, 'done');
+  assert.equal(scanState.items.length, 1);
+  assert.equal(scanState.items[0].asin, 'B07HHBQJGJ');
+  assert.equal(scanState.tabs[1].error, '休眠或冻结标签页已跳过');
+  assert.deepEqual(injectedCalls, [{ tabId: 1, mode: 'text' }, { tabId: 2, mode: 'search' }]);
+});
+
+test('popup search panel filters sponsored before deduping, switches modes, escapes HTML, and formats all copy options', async () => {
+  const dom = new JSDOM(fs.readFileSync(path.join(root, 'popup.html'), 'utf8'), { runScripts: 'outside-only' });
+  dom.window.chrome = {
+    runtime: {
+      sendMessage: async (msg) => {
+        if (msg.action === 'listOpenSearchTabs') return { tabs: [] };
+        return { status: 'idle' };
+      }
+    },
+    storage: { onChanged: { addListener() {} } }
+  };
+  dom.window.eval(fs.readFileSync(path.join(root, 'popup.js'), 'utf8'));
+
+  try {
+    const rawItems = [
+      { position: 1, asin: 'B0DUPLICATE', title: 'Sponsored Copy <img src=x>', itemHighlights: [], isSponsored: true, url: 'https://amazon.com/dp/B0DUPLICATE' },
+      { position: 2, asin: 'B0ORGANIC01', title: 'Organic Tree', itemHighlights: ['Pre-lit 6ft'], isSponsored: false, url: 'https://amazon.com/dp/B0ORGANIC01' },
+      { position: 3, asin: 'B0DUPLICATE', title: 'Organic Copy of Dup', itemHighlights: [], isSponsored: false, url: 'https://amazon.com/dp/B0DUPLICATE' },
+      { position: 4, asin: '', title: 'Title Without Asin', itemHighlights: [], isSponsored: false, url: '' }
+    ];
+
+    // With sponsored included + dedupe on: keeps first occurrence of B0DUPLICATE
+    const bothAll = dom.window.filterSearchItems(rawItems, { includeSponsored: true, dedupeAsin: true, mode: 'both' });
+    assert.deepEqual(bothAll.map(i => i.title), ['Sponsored Copy <img src=x>', 'Organic Tree', 'Title Without Asin']);
+
+    // With sponsored excluded + dedupe on: preserves the organic occurrence of B0DUPLICATE
+    const organicOnly = dom.window.filterSearchItems(rawItems, { includeSponsored: false, dedupeAsin: true, mode: 'both' });
+    assert.deepEqual(organicOnly.map(i => [i.asin, i.title]), [
+      ['B0ORGANIC01', 'Organic Tree'],
+      ['B0DUPLICATE', 'Organic Copy of Dup'],
+      ['', 'Title Without Asin']
+    ]);
+
+    // ASIN-only mode excludes items without ASIN
+    const asinOnly = dom.window.filterSearchItems(rawItems, { includeSponsored: false, dedupeAsin: true, mode: 'asin' });
+    assert.deepEqual(asinOnly.map(i => i.asin), ['B0ORGANIC01', 'B0DUPLICATE']);
+
+    // Formatting checks
+    assert.equal(
+      dom.window.formatSearchOutput(asinOnly, 'title_asin_tsv'),
+      'B0ORGANIC01\tOrganic Tree\nB0DUPLICATE\tOrganic Copy of Dup'
+    );
+    assert.equal(
+      dom.window.formatSearchOutput(asinOnly, 'title_asin_list'),
+      '1. [B0ORGANIC01] Organic Tree\n2. [B0DUPLICATE] Organic Copy of Dup'
+    );
+    assert.equal(
+      dom.window.formatSearchOutput(asinOnly, 'title_only'),
+      'Organic Tree\nOrganic Copy of Dup'
+    );
+    assert.equal(
+      dom.window.formatSearchOutput(asinOnly, 'title_only_numbered'),
+      '1. Organic Tree\n2. Organic Copy of Dup'
+    );
+    assert.equal(
+      dom.window.formatSearchOutput(asinOnly, 'asin_only_lines'),
+      'B0ORGANIC01\nB0DUPLICATE'
+    );
+    assert.equal(
+      dom.window.formatSearchOutput(asinOnly, 'asin_only_comma'),
+      'B0ORGANIC01,B0DUPLICATE'
+    );
+    const parsedJson = JSON.parse(dom.window.formatSearchOutput(asinOnly, 'json'));
+    assert.equal(parsedJson[0].asin, 'B0ORGANIC01');
+    assert.deepEqual(parsedJson[0].itemHighlights, ['Pre-lit 6ft']);
+    assert.equal(Object.hasOwn(parsedJson[1], 'itemHighlights'), false);
+
+    // Switching mode syncs format dropdown and renders escaped HTML
+    dom.window.applySearchScanState({ status: 'done', tabs: [{ query: 'christmas decorations' }], items: rawItems });
+    assert.equal(dom.window.document.querySelector('#results-search img'), null);
+
+    dom.window.setSearchExtractMode('asin');
+    assert.equal(dom.window.document.getElementById('search-format-select').value, 'asin_only_lines');
+    dom.window.setSearchExtractMode('title');
+    assert.equal(dom.window.document.getElementById('search-format-select').value, 'title_only');
+    dom.window.setSearchExtractMode('both');
+    assert.equal(dom.window.document.getElementById('search-format-select').value, 'title_asin_tsv');
+
+    await Promise.resolve();
+  } finally {
+    dom.window.close();
+  }
+});

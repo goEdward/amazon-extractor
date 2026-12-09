@@ -1,6 +1,7 @@
 // background.js — service worker
 
 const OPEN_TABS_SCAN_KEY = 'amazonExtractor.openTabsScan';
+const SEARCH_SCAN_KEY = 'amazonExtractor.searchScan';
 const TAB_EXTRACTION_TIMEOUT_MS = 10000;
 let openTabsScanPromise = null;
 
@@ -10,6 +11,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     task = startOpenTabsScan();
   } else if (msg.action === "getOpenTabsScanState") {
     task = getOpenTabsScanState();
+  } else if (msg.action === "listOpenSearchTabs") {
+    task = listOpenSearchTabs();
+  } else if (msg.action === "scanSearchTabs") {
+    task = scanSearchTabs(msg.tabIds);
+  } else if (msg.action === "getSearchScanState") {
+    task = getSearchScanState();
   } else if (msg.action === "extractFromUrls") {
     task = extractFromUrls(msg.urls, msg.mode || 'text');
   } else if (msg.action === "extractFromOpenTabs") {
@@ -151,6 +158,163 @@ async function runOpenTabsScanJob() {
     error: null
   });
   return finalResults;
+}
+
+// ── Search results: manual tab discovery & scan ──────────────────────────────
+async function listOpenSearchTabs() {
+  const [tabs, activeTabs] = await Promise.all([
+    chrome.tabs.query({}),
+    chrome.tabs.query({ active: true, lastFocusedWindow: true })
+  ]);
+  const activeTabId = activeTabs && activeTabs[0] ? activeTabs[0].id : null;
+  const searchTabs = tabs
+    .filter(tab => tab.url && isAmazonSearchUrl(tab.url))
+    .map(tab => describeSearchTab(tab, activeTabId))
+    .sort((a, b) => Number(b.active) - Number(a.active));
+  return { tabs: searchTabs };
+}
+
+async function getSearchScanState() {
+  const data = await chrome.storage.local.get(SEARCH_SCAN_KEY);
+  return data[SEARCH_SCAN_KEY] || {
+    status: 'idle',
+    tabs: [],
+    items: [],
+    error: null,
+    updatedAt: null
+  };
+}
+
+async function scanSearchTabs(tabIds) {
+  const requestedIds = Array.isArray(tabIds)
+    ? Array.from(new Set(tabIds.map(id => Number(id)).filter(Number.isInteger)))
+    : [];
+  if (!requestedIds.length) {
+    return {
+      status: 'error',
+      tabs: [],
+      items: [],
+      error: '请至少选择一个亚马逊搜索结果标签页',
+      updatedAt: Date.now()
+    };
+  }
+
+  const perTabResults = new Array(requestedIds.length);
+  await runWithConcurrency(requestedIds, 3, async (tabId, index) => {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (_) {
+      perTabResults[index] = {
+        tabId,
+        url: '',
+        query: '',
+        page: 1,
+        host: '',
+        items: [],
+        error: '标签页已关闭或不可访问'
+      };
+      return;
+    }
+
+    const meta = describeSearchTab(tab, null);
+    if (!isAmazonSearchUrl(tab.url)) {
+      perTabResults[index] = {
+        tabId: tab.id,
+        url: tab.url || '',
+        query: meta.query,
+        page: meta.page,
+        host: meta.host,
+        items: [],
+        error: '该标签页已离开亚马逊搜索结果页'
+      };
+      return;
+    }
+
+    if (!isTabReadyForScan(tab)) {
+      perTabResults[index] = {
+        tabId: tab.id,
+        url: tab.url || '',
+        query: meta.query,
+        page: meta.page,
+        host: meta.host,
+        items: [],
+        error: tab.discarded || tab.frozen ? '休眠或冻结标签页已跳过' : '标签页尚未加载完成，已跳过'
+      };
+      return;
+    }
+
+    const data = await withTimeout(
+      injectAndExtract(tab.id, 'search'),
+      TAB_EXTRACTION_TIMEOUT_MS,
+      `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），已跳过`
+    );
+
+    const rawItems = Array.isArray(data && data.items) ? data.items : [];
+    const normalizedItems = rawItems.map(item => ({
+      position: item.position || 0,
+      asin: item.asin || '',
+      title: item.title || '',
+      itemHighlights: Array.isArray(item.itemHighlights) ? item.itemHighlights : [],
+      isSponsored: Boolean(item.isSponsored),
+      url: item.url || '',
+      sourceTabId: tab.id,
+      sourceQuery: (data && data.query) || meta.query || '',
+      sourcePage: (data && data.page) || meta.page || 1,
+      sourceHost: meta.host || '',
+      sourceUrl: (data && data.url) || tab.url || ''
+    }));
+
+    perTabResults[index] = {
+      tabId: tab.id,
+      url: (data && data.url) || tab.url || '',
+      query: (data && data.query) || meta.query || '',
+      page: (data && data.page) || meta.page || 1,
+      host: meta.host || '',
+      count: normalizedItems.length,
+      items: normalizedItems,
+      error: (data && data.error) || null
+    };
+  });
+
+  const tabsSummary = perTabResults.filter(Boolean);
+  const allItems = tabsSummary.flatMap(entry => entry.items || []);
+  const tabErrors = tabsSummary.filter(entry => entry.error).map(entry => entry.error);
+  const state = {
+    status: allItems.length ? 'done' : (tabErrors.length ? 'error' : 'done'),
+    tabs: tabsSummary.map(({ items, ...summary }) => summary),
+    items: allItems,
+    error: allItems.length ? null : (tabErrors[0] || '未检测到搜索结果商品'),
+    updatedAt: Date.now()
+  };
+
+  await chrome.storage.local.set({ [SEARCH_SCAN_KEY]: state });
+  return state;
+}
+
+function describeSearchTab(tab, activeTabId) {
+  let query = '';
+  let page = 1;
+  let host = '';
+  try {
+    const u = new URL(tab.url);
+    host = u.hostname.replace(/^www\./i, '');
+    query = (u.searchParams.get('k') || u.searchParams.get('field-keywords') || '').trim();
+    page = parseInt(u.searchParams.get('page'), 10) || 1;
+  } catch (_) {}
+  return {
+    id: tab.id,
+    url: tab.url || '',
+    title: tab.title || '',
+    host,
+    query,
+    page,
+    active: tab.id === activeTabId,
+    ready: isTabReadyForScan(tab),
+    status: tab.status || '',
+    discarded: Boolean(tab.discarded),
+    frozen: Boolean(tab.frozen)
+  };
 }
 
 // ── Text: scan open tabs ─────────────────────────────────────────────────────
@@ -403,6 +567,16 @@ function isAmazonProductUrl(url) {
     return (
       isAmazonHostname(u.hostname) &&
       /\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:[/?]|$)/i.test(u.pathname)
+    );
+  } catch { return false; }
+}
+
+function isAmazonSearchUrl(url) {
+  try {
+    const u = new URL(url);
+    return (
+      isAmazonHostname(u.hostname) &&
+      (/^\/s(?:\/|$)/i.test(u.pathname) || /^\/gp\/search(?:\/|$)/i.test(u.pathname))
     );
   } catch { return false; }
 }

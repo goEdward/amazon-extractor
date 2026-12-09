@@ -1,4 +1,4 @@
-// popup.js — v2.0.16
+// popup.js — v2.1.0
 
 let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
@@ -9,6 +9,16 @@ let imgData = { mainImages: [], aplusImages: [], asin: '' };
 let selectedMainIdxs = new Set();
 let selectedAplusIdxs = new Set();
 let currentSubTab = 'main';
+// Search results state
+let openSearchTabs = [];
+let selectedSearchTabIds = new Set();
+let hasInitializedSearchTabs = false;
+let searchRawItems = [];
+let searchVisibleItems = [];
+let searchExtractMode = 'both'; // 'both' | 'title' | 'asin'
+let searchIncludeSponsored = true;
+let searchDedupeAsin = true;
+let searchLastMeta = { tabs: [], error: null };
 
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -40,11 +50,15 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     currentPanel = btn.dataset.tab;
     allResults = textResultsByPanel[currentPanel] || [];
     document.getElementById(`panel-${currentPanel}`).classList.add('active');
+    if (currentPanel === 'search') {
+      refreshOpenSearchTabs();
+    }
     updateBottomBar();
   });
 });
 
 restoreOpenTabsScanState();
+restoreSearchScanState();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes['amazonExtractor.openTabsScan']) {
     applyOpenTabsScanState(changes['amazonExtractor.openTabsScan'].newValue);
@@ -539,13 +553,22 @@ function getSelectedTextItems() {
 function updateBottomBar() {
   const bar = document.getElementById('bottom-bar');
   const imgBar = document.getElementById('img-bottom-bar');
+  const searchBar = document.getElementById('search-bottom-bar');
   const content = document.querySelector('.content');
   if (currentPanel === 'images') {
     bar.classList.remove('visible');
+    if (searchBar) searchBar.classList.remove('visible');
     updateImgBottomBar();
     return;
   }
+  if (currentPanel === 'search') {
+    bar.classList.remove('visible');
+    imgBar.classList.remove('visible');
+    updateSearchBottomBar();
+    return;
+  }
   imgBar.classList.remove('visible');
+  if (searchBar) searchBar.classList.remove('visible');
   const items = getSelectedTextItems();
   const label = document.getElementById('copy-label');
   if (items.length > 0) {
@@ -556,6 +579,453 @@ function updateBottomBar() {
     bar.classList.remove('visible');
     content.classList.remove('has-bottom-bar');
   }
+}
+
+// ── Search results panel ──────────────────────────────────────────
+
+const SEARCH_DEFAULT_FORMAT_BY_MODE = {
+  both: 'title_asin_tsv',
+  title: 'title_only',
+  asin: 'asin_only_lines'
+};
+
+document.querySelectorAll('#search-mode-pills .mode-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    setSearchExtractMode(btn.dataset.searchMode || 'both');
+  });
+});
+
+function setSearchExtractMode(mode) {
+  if (!['both', 'title', 'asin'].includes(mode)) mode = 'both';
+  searchExtractMode = mode;
+  document.querySelectorAll('#search-mode-pills .mode-pill').forEach(b => {
+    b.classList.toggle('active', b.dataset.searchMode === mode);
+  });
+  const formatSelect = document.getElementById('search-format-select');
+  if (formatSelect && SEARCH_DEFAULT_FORMAT_BY_MODE[mode]) {
+    formatSelect.value = SEARCH_DEFAULT_FORMAT_BY_MODE[mode];
+  }
+  if (searchRawItems.length) {
+    renderSearchResults();
+  } else {
+    updateSearchBottomBar();
+  }
+}
+
+document.getElementById('search-include-sponsored').addEventListener('change', e => {
+  searchIncludeSponsored = e.target.checked;
+  if (searchRawItems.length) renderSearchResults();
+});
+
+document.getElementById('search-dedupe-asin').addEventListener('change', e => {
+  searchDedupeAsin = e.target.checked;
+  if (searchRawItems.length) renderSearchResults();
+});
+
+document.getElementById('search-tabs-refresh').addEventListener('click', () => {
+  refreshOpenSearchTabs();
+});
+
+document.getElementById('search-tabs-all').addEventListener('click', () => {
+  openSearchTabs.forEach(tab => {
+    if (tab.ready) selectedSearchTabIds.add(tab.id);
+  });
+  hasInitializedSearchTabs = true;
+  renderSearchTabList();
+});
+
+document.getElementById('search-tabs-none').addEventListener('click', () => {
+  selectedSearchTabIds.clear();
+  hasInitializedSearchTabs = true;
+  renderSearchTabList();
+});
+
+document.getElementById('btn-scan-search').addEventListener('click', async () => {
+  const tabIds = openSearchTabs
+    .filter(tab => tab.ready && selectedSearchTabIds.has(tab.id))
+    .map(tab => tab.id);
+  if (!tabIds.length) {
+    alert('请先勾选至少一个已就绪的亚马逊搜索结果标签页');
+    return;
+  }
+
+  setSearchLoading(true);
+  const progress = document.getElementById('progress-search');
+  const progressText = document.getElementById('progress-text-search');
+  const progressFill = document.getElementById('progress-fill-search');
+  const empty = document.getElementById('empty-search');
+  empty.style.display = 'none';
+  progress.style.display = 'block';
+  progressText.textContent = `正在扫描 ${tabIds.length} 个搜索结果页...`;
+  progressFill.style.width = '35%';
+
+  try {
+    const state = await sendBackgroundMessage({ action: 'scanSearchTabs', tabIds });
+    applySearchScanState(state);
+  } catch (e) {
+    progressText.textContent = `扫描失败：${e.message}`;
+    progressFill.style.width = '100%';
+    alert('提取失败：' + e.message);
+  } finally {
+    setSearchLoading(false);
+  }
+});
+
+document.getElementById('search-copy-btn').addEventListener('click', async () => {
+  const format = document.getElementById('search-format-select').value;
+  const items = getSelectedSearchItems();
+  if (!items.length) { alert('请至少选择一条搜索结果'); return; }
+
+  const text = formatSearchOutput(items, format);
+  if (!text.trim()) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); document.body.removeChild(ta);
+  }
+  const btn = document.getElementById('search-copy-btn');
+  const label = document.getElementById('search-copy-label');
+  btn.classList.add('copied');
+  label.textContent = `✓ 已复制 (${items.length})`;
+  setTimeout(() => {
+    btn.classList.remove('copied');
+    updateSearchBottomBar();
+  }, 2000);
+});
+
+async function refreshOpenSearchTabs() {
+  try {
+    const res = await sendBackgroundMessage({ action: 'listOpenSearchTabs' });
+    const tabs = Array.isArray(res && res.tabs) ? res.tabs : [];
+    const availableIds = new Set(tabs.filter(t => t.ready).map(t => t.id));
+
+    if (!hasInitializedSearchTabs) {
+      selectedSearchTabIds.clear();
+      const activeReady = tabs.find(t => t.active && t.ready);
+      const readyTabs = tabs.filter(t => t.ready);
+      if (activeReady) {
+        selectedSearchTabIds.add(activeReady.id);
+      } else if (readyTabs.length === 1) {
+        selectedSearchTabIds.add(readyTabs[0].id);
+      }
+      hasInitializedSearchTabs = true;
+    } else {
+      for (const id of Array.from(selectedSearchTabIds)) {
+        if (!availableIds.has(id)) selectedSearchTabIds.delete(id);
+      }
+    }
+
+    openSearchTabs = tabs;
+    renderSearchTabList();
+  } catch (_) {}
+}
+
+function renderSearchTabList() {
+  const list = document.getElementById('search-tabs-list');
+  const summary = document.getElementById('search-tabs-summary');
+  const scanBtn = document.getElementById('btn-scan-search');
+  if (!list || !summary) return;
+
+  const readyCount = openSearchTabs.filter(t => t.ready).length;
+  const checkedCount = openSearchTabs.filter(t => t.ready && selectedSearchTabIds.has(t.id)).length;
+  summary.textContent = `已开搜索页 (${openSearchTabs.length}) · 已选 ${checkedCount}`;
+
+  if (!openSearchTabs.length) {
+    list.innerHTML = '<div class="search-tabs-empty">未检测到已打开的亚马逊搜索结果页（如 amazon.com/s?k=...）</div>';
+    if (scanBtn) scanBtn.disabled = true;
+    return;
+  }
+
+  list.innerHTML = '';
+  openSearchTabs.forEach(tab => {
+    const row = document.createElement('label');
+    row.className = 'search-tab-row' + (tab.ready ? '' : ' disabled');
+    const isChecked = tab.ready && selectedSearchTabIds.has(tab.id);
+    const labelText = tab.query || truncate(tab.title || tab.url, 36);
+    const statusTag = tab.ready
+      ? `${tab.host || 'amazon'}${tab.page > 1 ? ` · P${tab.page}` : ''}`
+      : (tab.discarded || tab.frozen ? '休眠' : '加载中');
+
+    row.innerHTML = `
+      <input type="checkbox" class="search-tab-checkbox" value="${tab.id}" ${isChecked ? 'checked' : ''} ${tab.ready ? '' : 'disabled'}>
+      ${tab.active ? '<span class="search-tab-badge">当前</span>' : ''}
+      <span class="search-tab-name" title="${escapeHtml(tab.url)}">${escapeHtml(labelText)}</span>
+      <span class="search-tab-meta">${escapeHtml(statusTag)}</span>
+    `;
+
+    const cb = row.querySelector('input');
+    cb.addEventListener('change', () => {
+      if (cb.checked) selectedSearchTabIds.add(tab.id);
+      else selectedSearchTabIds.delete(tab.id);
+      const nextChecked = openSearchTabs.filter(t => t.ready && selectedSearchTabIds.has(t.id)).length;
+      summary.textContent = `已开搜索页 (${openSearchTabs.length}) · 已选 ${nextChecked}`;
+      if (scanBtn) scanBtn.disabled = nextChecked === 0;
+    });
+
+    list.appendChild(row);
+  });
+
+  if (scanBtn) scanBtn.disabled = readyCount === 0 || checkedCount === 0;
+}
+
+async function restoreSearchScanState() {
+  try {
+    const state = await sendBackgroundMessage({ action: 'getSearchScanState' });
+    if (state && state.status && state.status !== 'idle') {
+      applySearchScanState(state);
+    }
+  } catch (_) {}
+}
+
+function applySearchScanState(state) {
+  if (!state) return;
+  searchRawItems = Array.isArray(state.items) ? state.items : [];
+  searchLastMeta = {
+    tabs: Array.isArray(state.tabs) ? state.tabs : [],
+    error: state.error || null
+  };
+
+  const progress = document.getElementById('progress-search');
+  const progressText = document.getElementById('progress-text-search');
+  const progressFill = document.getElementById('progress-fill-search');
+  const empty = document.getElementById('empty-search');
+  const emptyText = document.getElementById('empty-search-text');
+
+  if (state.status === 'error' && !searchRawItems.length) {
+    progress.style.display = 'block';
+    progressText.textContent = `扫描失败：${state.error || '未知错误'}`;
+    progressFill.style.width = '100%';
+    document.getElementById('results-search').style.display = 'none';
+    emptyText.textContent = state.error || '未提取到搜索结果';
+    empty.style.display = 'flex';
+    searchVisibleItems = [];
+    updateSearchBottomBar();
+    return;
+  }
+
+  if (searchRawItems.length) {
+    const queries = Array.from(new Set(searchLastMeta.tabs.map(t => t.query).filter(Boolean)));
+    const querySuffix = queries.length ? `（${truncate(queries.join(' / '), 34)}）` : '';
+    const spCount = searchRawItems.filter(i => i.isSponsored).length;
+    progress.style.display = 'block';
+    progressText.textContent = `✓ 完成，共扫到 ${searchRawItems.length} 条${spCount ? `（含 ${spCount} 条广告）` : ''}${querySuffix}`;
+    progressFill.style.width = '100%';
+    renderSearchResults();
+  } else if (state.status === 'done') {
+    progress.style.display = 'block';
+    progressText.textContent = '✓ 扫描完成，共 0 条';
+    progressFill.style.width = '100%';
+    document.getElementById('results-search').style.display = 'none';
+    emptyText.textContent = '未检测到搜索结果商品';
+    empty.style.display = 'flex';
+    searchVisibleItems = [];
+    updateSearchBottomBar();
+  }
+}
+
+function filterSearchItems(rawItems, options = {}) {
+  const {
+    includeSponsored = true,
+    dedupeAsin = true,
+    mode = 'both'
+  } = options;
+  const list = Array.isArray(rawItems) ? rawItems : [];
+  const afterSponsored = includeSponsored ? list : list.filter(item => !item.isSponsored);
+  const afterMode = afterSponsored.filter(item => {
+    if (mode === 'asin') return Boolean(item && item.asin);
+    if (mode === 'title') return Boolean(item && item.title);
+    return Boolean(item && (item.asin || item.title));
+  });
+  if (!dedupeAsin) return afterMode;
+
+  const seenAsins = new Set();
+  return afterMode.filter(item => {
+    const asin = (item && item.asin ? String(item.asin).trim().toUpperCase() : '');
+    if (!asin) return true;
+    if (seenAsins.has(asin)) return false;
+    seenAsins.add(asin);
+    return true;
+  });
+}
+
+function renderSearchResults() {
+  const wrap = document.getElementById('results-search');
+  const empty = document.getElementById('empty-search');
+  const emptyText = document.getElementById('empty-search-text');
+
+  searchVisibleItems = filterSearchItems(searchRawItems, {
+    includeSponsored: searchIncludeSponsored,
+    dedupeAsin: searchDedupeAsin,
+    mode: searchExtractMode
+  });
+
+  wrap.innerHTML = '';
+  if (!searchVisibleItems.length) {
+    wrap.style.display = 'none';
+    emptyText.textContent = searchRawItems.length
+      ? '当前筛选/模式下无符合条件的商品'
+      : '未检测到搜索结果商品';
+    empty.style.display = 'flex';
+    updateSearchBottomBar();
+    return;
+  }
+
+  empty.style.display = 'none';
+  wrap.style.display = 'flex';
+
+  const header = document.createElement('div');
+  header.className = 'results-header';
+  const filteredNote = searchVisibleItems.length !== searchRawItems.length
+    ? ` / 共扫 ${searchRawItems.length} 条`
+    : '';
+  header.innerHTML = `
+    <span class="results-count">显示 ${searchVisibleItems.length} 条${filteredNote}</span>
+    <div class="results-actions">
+      <button class="btn-sm" id="sel-all-search">全选</button>
+      <button class="btn-sm" id="desel-search">取消</button>
+    </div>
+  `;
+  wrap.appendChild(header);
+
+  header.querySelector('#sel-all-search').addEventListener('click', () => {
+    wrap.querySelectorAll('.search-item-checkbox').forEach(cb => { cb.checked = true; });
+    wrap.querySelectorAll('.search-card').forEach(c => c.classList.add('selected'));
+    updateSearchBottomBar();
+  });
+  header.querySelector('#desel-search').addEventListener('click', () => {
+    wrap.querySelectorAll('.search-item-checkbox').forEach(cb => { cb.checked = false; });
+    wrap.querySelectorAll('.search-card').forEach(c => c.classList.remove('selected'));
+    updateSearchBottomBar();
+  });
+
+  searchVisibleItems.forEach((item, idx) => {
+    const card = document.createElement('div');
+    card.className = 'search-card selected';
+    const highlights = getItemHighlights(item);
+    const spHtml = item.isSponsored ? '<span class="sp-badge">SP</span>' : '';
+    const asinHtml = item.asin ? `<span class="search-asin-pill">${escapeHtml(item.asin)}</span>` : '';
+
+    let bodyHtml = '';
+    if (searchExtractMode === 'asin') {
+      bodyHtml = `
+        <div class="search-meta-line">${asinHtml}${spHtml}</div>
+        ${item.title ? `<div class="search-title-muted">${escapeHtml(item.title)}</div>` : ''}
+      `;
+    } else if (searchExtractMode === 'title') {
+      bodyHtml = `
+        ${spHtml ? `<div class="search-meta-line">${spHtml}</div>` : ''}
+        <div class="search-title-text">${escapeHtml(item.title)}</div>
+        ${highlights.length ? `<div class="search-sub-highlight">${escapeHtml(highlights.join(' · '))}</div>` : ''}
+      `;
+    } else {
+      bodyHtml = `
+        <div class="search-meta-line">${asinHtml}${spHtml}</div>
+        ${item.title ? `<div class="search-title-text">${escapeHtml(item.title)}</div>` : ''}
+        ${highlights.length ? `<div class="search-sub-highlight">${escapeHtml(highlights.join(' · '))}</div>` : ''}
+      `;
+    }
+
+    card.innerHTML = `
+      <div class="search-card-header">
+        <input type="checkbox" class="card-checkbox search-item-checkbox" checked data-idx="${idx}">
+        <span class="search-rank">#${idx + 1}</span>
+        <div class="search-body">${bodyHtml}</div>
+      </div>
+    `;
+
+    const cb = card.querySelector('.search-item-checkbox');
+    cb.addEventListener('change', () => {
+      card.classList.toggle('selected', cb.checked);
+      updateSearchBottomBar();
+    });
+    card.querySelector('.search-card-header').addEventListener('click', e => {
+      if (e.target === cb) return;
+      cb.checked = !cb.checked;
+      card.classList.toggle('selected', cb.checked);
+      updateSearchBottomBar();
+    });
+
+    wrap.appendChild(card);
+  });
+
+  const spacer = document.createElement('div');
+  spacer.className = 'results-tail-spacer';
+  wrap.appendChild(spacer);
+  updateSearchBottomBar();
+}
+
+function getSelectedSearchItems() {
+  const wrap = document.getElementById('results-search');
+  if (!wrap) return [];
+  return Array.from(wrap.querySelectorAll('.search-item-checkbox:checked'))
+    .map(cb => searchVisibleItems[parseInt(cb.dataset.idx, 10)])
+    .filter(Boolean);
+}
+
+function formatSearchOutput(items, format) {
+  const list = Array.isArray(items) ? items : [];
+  if (format === 'json') {
+    return JSON.stringify(list.map(i => {
+      const highlights = getItemHighlights(i);
+      return {
+        position: i.position || 0,
+        asin: i.asin || '',
+        title: i.title || '',
+        ...(highlights.length ? { itemHighlights: highlights } : {}),
+        sponsored: Boolean(i.isSponsored),
+        url: i.url || ''
+      };
+    }), null, 2);
+  }
+  if (format === 'title_asin_tsv') {
+    return list.map(i => `${i.asin || ''}\t${i.title || ''}`).join('\n');
+  }
+  if (format === 'title_asin_list') {
+    return list
+      .map((i, idx) => `${idx + 1}. ${i.asin ? `[${i.asin}] ` : ''}${i.title || ''}`.trim())
+      .join('\n');
+  }
+  if (format === 'title_only') {
+    return list.map(i => i.title || '').filter(Boolean).join('\n');
+  }
+  if (format === 'title_only_numbered') {
+    return list
+      .map(i => i.title || '')
+      .filter(Boolean)
+      .map((title, idx) => `${idx + 1}. ${title}`)
+      .join('\n');
+  }
+  if (format === 'asin_only_lines') {
+    return list.map(i => i.asin || '').filter(Boolean).join('\n');
+  }
+  if (format === 'asin_only_comma') {
+    return list.map(i => i.asin || '').filter(Boolean).join(',');
+  }
+  return list.map(i => `${i.asin || ''}\t${i.title || ''}`).join('\n');
+}
+
+function updateSearchBottomBar() {
+  const bar = document.getElementById('search-bottom-bar');
+  const content = document.querySelector('.content');
+  const label = document.getElementById('search-copy-label');
+  if (!bar || !label) return;
+  const items = getSelectedSearchItems();
+  if (currentPanel === 'search' && items.length > 0) {
+    bar.classList.add('visible');
+    content.classList.add('has-bottom-bar');
+    label.textContent = `📋 复制 (${items.length})`;
+  } else {
+    bar.classList.remove('visible');
+    if (currentPanel === 'search') content.classList.remove('has-bottom-bar');
+  }
+}
+
+function setSearchLoading(loading) {
+  document.getElementById('spinner-search').style.display = loading ? 'block' : 'none';
+  document.getElementById('btn-scan-search').disabled = loading;
+  document.getElementById('search-scan-label').textContent = loading ? '扫描中...' : '🔎 扫描选中搜索页';
 }
 
 function setLoading(panel, loading) {

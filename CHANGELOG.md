@@ -1,5 +1,16 @@
 # Local Changes
 
+## 2.1.0 - Manual Amazon search results scanner (Title / ASIN)
+
+- Add a dedicated `🔎 搜索页` tab to manually select and scan open Amazon search results pages (such as `https://amazon.com/s?k=christmas+decorations` and `/gp/search` across supported Amazon marketplaces).
+- Keep default open-tabs product scanning (`🗂 已开标签页`) strictly limited to product detail pages (`/dp/` and `/gp/product/`) so search results pages are never scanned automatically.
+- Extract search result ASINs, titles, sponsored status, and optional 2026 `.title-differentiators` highlights while ignoring non-result `[data-asin]` widgets, sustainability badge headings, and unlinked brand headings.
+- Support switching between `标题 + ASIN`, `仅标题`, and `仅 ASIN` modes, filtering sponsored items, deduplicating by ASIN (after sponsored filtering so organic matches are preserved), and copying as TSV/Excel, numbered lists, plain lines, comma-separated ASINs, or JSON.
+
+Validation: all 12 automated tests (9 existing regression tests + 3 search-results extraction/isolation/filtering/export tests) and JavaScript syntax checks passed; live DOM verification on `https://www.amazon.com/s?k=christmas+decorations` extracted all 48 visible products with 0 missing titles, 0 missing ASINs, and 0 badge heading leaks.
+
+Baseline for rollback: `324e266`.
+
 ## 2.0.16 - Copy names and highlights together
 
 - Add a 标题 + 亮点 copy option for selected products, with separate Item Name and unnumbered Item Highlights paragraphs.

@@ -1,5 +1,5 @@
-// content.js — injected into Amazon product pages
-// Supports two modes: 'text' (title+bullets) and 'images' (main/alt/aplus)
+// content.js — injected into Amazon product & search pages
+// Supports three modes: 'text' (title+bullets), 'images' (main/alt/aplus), and 'search' (search results title/ASIN)
 
 (function () {
 
@@ -301,9 +301,217 @@
     return result;
   }
 
+  // ── Search results extraction ────────────────────────────────────
+
+  const SPONSORED_LABEL_RE = /^(?:sponsored|gesponsert|sponsoris[ée]|patrocinado|sponsorizzato|スポンサー)$/i;
+  const SPONSORED_ARIA_PREFIX_RE = /^(?:sponsored ad|gesponserte anzeige|annonce sponsoris[ée]e|anuncio patrocinado|annuncio sponsorizzato|スポンサープロダクト)\s*[-–—:]\s*/i;
+
+  function readVisibleText(el) {
+    if (!el) return '';
+    if (!el.querySelector('.a-offscreen, .s-sponsored-label-text')) {
+      return normalizeText(el.innerText || el.textContent);
+    }
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('.a-offscreen, .s-sponsored-label-text').forEach(node => node.remove());
+    return normalizeText(copy.textContent);
+  }
+
+  function extractAsinFromHref(href) {
+    if (!href) return '';
+    const direct = href.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[/?#]|$)/i);
+    if (direct) return direct[1].toUpperCase();
+    try {
+      const u = new URL(href, window.location.href);
+      const nestedUrl = u.searchParams.get('url');
+      if (nestedUrl) {
+        const nested = nestedUrl.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[/?#]|$)/i);
+        if (nested) return nested[1].toUpperCase();
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  function extractCardTitleAndHighlights(card) {
+    const titleRecipe = card.querySelector('[data-cy="title-recipe"], .s-title-instructions-style');
+    let title = '';
+    let h2Aria = '';
+
+    if (titleRecipe) {
+      const productLinkedCandidates = Array.from(
+        titleRecipe.querySelectorAll('a[href*="/dp/"] h2, h2 a[href*="/dp/"], a[href*="/gp/product/"] h2, h2 a[href*="/gp/product/"], a[href*="/sspa/click"] h2, h2 a[href*="/sspa/click"]')
+      ).filter(el => !isHidden(el));
+      const genericLinkedCandidates = Array.from(titleRecipe.querySelectorAll('a h2, h2 a'))
+        .filter(el => !isHidden(el));
+      const linkedCandidates = dedupe([...productLinkedCandidates, ...genericLinkedCandidates]);
+      for (const el of linkedCandidates) {
+        const text = readVisibleText(el);
+        if (text) {
+          title = text;
+          const h2 = el.tagName.toLowerCase() === 'h2' ? el : el.closest('h2');
+          if (h2) h2Aria = h2.getAttribute('aria-label') || '';
+          break;
+        }
+      }
+
+      if (!title) {
+        const headingCandidates = Array.from(titleRecipe.querySelectorAll('h2'))
+          .filter(el => !isHidden(el))
+          .map(el => ({
+            el,
+            text: readVisibleText(el),
+            aria: el.getAttribute('aria-label') || ''
+          }))
+          .filter(item => item.text);
+        if (headingCandidates.length) {
+          const picked = headingCandidates.reduce((best, cur) =>
+            cur.text.length > best.text.length ? cur : best
+          );
+          title = picked.text;
+          h2Aria = picked.aria;
+        }
+      }
+
+      if (!title) {
+        const linkCandidates = Array.from(titleRecipe.querySelectorAll('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]'))
+          .filter(el => !isHidden(el));
+        for (const el of linkCandidates) {
+          const text = readVisibleText(el);
+          if (text && !SPONSORED_LABEL_RE.test(text)) {
+            title = text;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!title) {
+      const fallbackCandidates = Array.from(
+        card.querySelectorAll('a[href*="/dp/"] h2, h2 a[href*="/dp/"], a[href*="/gp/product/"] h2, h2 a[href*="/gp/product/"], a[href*="/sspa/click"] h2, h2 a[href*="/sspa/click"]')
+      ).filter(el => !isHidden(el));
+      for (const el of fallbackCandidates) {
+        const text = readVisibleText(el);
+        if (text) {
+          title = text;
+          const h2 = el.tagName.toLowerCase() === 'h2' ? el : el.closest('h2');
+          if (h2) h2Aria = h2.getAttribute('aria-label') || '';
+          break;
+        }
+      }
+    }
+
+    if (!title) {
+      const ariaH2 = Array.from(card.querySelectorAll('h2[aria-label]')).find(el => !isHidden(el));
+      if (ariaH2) {
+        h2Aria = ariaH2.getAttribute('aria-label') || '';
+        title = normalizeText(h2Aria.replace(SPONSORED_ARIA_PREFIX_RE, ''));
+      }
+    }
+
+    title = normalizeText(title.replace(SPONSORED_ARIA_PREFIX_RE, ''));
+
+    const itemHighlights = titleRecipe
+      ? dedupe(
+          Array.from(titleRecipe.querySelectorAll('.title-differentiators'))
+            .filter(el => !isHidden(el))
+            .map(el => readVisibleText(el))
+            .filter(Boolean)
+        )
+      : [];
+
+    return { title, itemHighlights, h2Aria, titleRecipe };
+  }
+
+  function isSponsoredCard(card, titleRecipe, h2Aria) {
+    if (card.classList.contains('AdHolder')) return true;
+    if (card.querySelector('.puis-sponsored-label-text, .s-sponsored-label-info-icon, [data-component-type="sp-sponsored-result"], [data-a-popover*="sp-info-popover"]')) {
+      return true;
+    }
+    if (h2Aria && SPONSORED_ARIA_PREFIX_RE.test(h2Aria)) return true;
+    if (titleRecipe) {
+      const hasSponsoredText = Array.from(titleRecipe.querySelectorAll('span, a')).some(el =>
+        !isHidden(el) && SPONSORED_LABEL_RE.test(normalizeText(el.innerText || el.textContent))
+      );
+      if (hasSponsoredText) return true;
+    }
+    const primaryLink = (titleRecipe || card).querySelector('a[href*="/sspa/click"]');
+    if (primaryLink) return true;
+    return false;
+  }
+
+  function extractSearchResults() {
+    let query = '';
+    let page = 1;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      query = normalizeText(params.get('k') || params.get('field-keywords') || params.get('rh') || '');
+      page = parseInt(params.get('page'), 10) || 1;
+    } catch (_) {}
+
+    const result = {
+      url: window.location.href,
+      marketplace: window.location.hostname || '',
+      query,
+      page,
+      items: [],
+      error: null
+    };
+
+    try {
+      let cards = Array.from(document.querySelectorAll('[data-component-type="s-search-result"]'));
+      if (!cards.length) {
+        cards = Array.from(document.querySelectorAll('.s-main-slot .s-result-item[data-asin], [data-asin].s-result-item'))
+          .filter(card => !card.querySelector('[data-component-type="s-search-result"]'));
+      }
+
+      for (const card of cards) {
+        if (isHidden(card)) continue;
+
+        let asin = normalizeText(card.getAttribute('data-asin') || '').toUpperCase();
+        if (!/^[A-Z0-9]{10}$/.test(asin)) asin = '';
+
+        const { title, itemHighlights, h2Aria, titleRecipe } = extractCardTitleAndHighlights(card);
+        const linkScope = titleRecipe || card;
+        const linkEl = linkScope.querySelector('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]') ||
+                       card.querySelector('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]');
+        const rawHref = linkEl ? (linkEl.getAttribute('href') || '') : '';
+
+        if (!asin && rawHref) {
+          asin = extractAsinFromHref(rawHref);
+        }
+
+        if (!asin && !title) continue;
+
+        let productUrl = '';
+        if (asin) {
+          productUrl = `${window.location.origin}/dp/${asin}`;
+        } else if (rawHref) {
+          try { productUrl = new URL(rawHref, window.location.href).href; } catch (_) {}
+        }
+
+        result.items.push({
+          position: result.items.length + 1,
+          asin,
+          title,
+          itemHighlights,
+          isSponsored: isSponsoredCard(card, titleRecipe, h2Aria),
+          url: productUrl
+        });
+      }
+
+      if (!result.items.length) {
+        result.error = '未检测到搜索结果商品，请确认搜索结果页已完全加载';
+      }
+    } catch (e) {
+      result.error = e.message;
+    }
+
+    return result;
+  }
+
   // Dispatch by injected mode variable
   const mode = window.__amazonExtractMode || 'text';
   if (mode === 'images') return extractImages();
+  if (mode === 'search') return extractSearchResults();
   return extractTextData();
 
 })();
