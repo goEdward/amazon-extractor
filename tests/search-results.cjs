@@ -304,3 +304,20 @@ test('popup search panel filters sponsored before deduping, switches modes, esca
     dom.window.close();
   }
 });
+
+test("partial scans report both counts and clipboard fallback checks the result", async () => {
+  const {window:w} = new JSDOM(fs.readFileSync('popup.html','utf8'), {runScripts:'outside-only'});
+  w.chrome = {runtime:{sendMessage:async()=>({status:'idle',tabs:[]})},storage:{onChanged:{addListener(){}}}};
+  w.eval(fs.readFileSync('popup.js','utf8'));
+  w.applySearchScanState({status:'done', tabs:[{}, {error:'closed'}], items:[{title:'sample',asin:'B000000001'}]});
+  assert.match(w.document.querySelector('#progress-text-search').textContent, /成功 1 页，失败 1 页/);
+  const count = w.document.querySelectorAll('textarea').length;
+  for (const ok of [false,true]) {
+    w.document.execCommand = () => ok;
+    assert.equal(await w.copyText('sample'), ok);
+  }
+  w.document.execCommand = () => {throw Error('denied');};
+  assert.equal(await w.copyText('sample'), false);
+  assert.equal(w.document.querySelectorAll('textarea').length, count);
+  w.close();
+});

@@ -5,16 +5,17 @@
 
   // ── Shared helpers ───────────────────────────────────────────────
 
+  function visible(el) {
+    for (; el; el = el.parentElement) {
+      const style = window.getComputedStyle(el);
+      if (el.matches('[hidden],.aok-hidden,.a-hidden') || style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    return true;
+  }
+
   function getAsin() {
     const path = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1].toUpperCase();
     const valid = v => /^[a-z0-9]{10}$/i.test(v || '') ? v.toUpperCase() : '';
-    function visible(el) {
-      for (; el; el = el.parentElement) {
-        const style = window.getComputedStyle(el);
-        if (el.matches('[hidden],.aok-hidden,.a-hidden') || style.display === 'none' || style.visibility === 'hidden') return false;
-      }
-      return true;
-    }
     const boxes = new Set(), selected = new Set();
     for (const input of document.querySelectorAll('#addToCart input[name="ASIN" i],#buybox input[name="ASIN" i],#buyNow input[name="ASIN" i],form[action*="add-to-cart"] input[name="ASIN" i]')) {
       if (!input.matches(':disabled') && valid(input.value) && visible(input.parentElement)) boxes.add(valid(input.value));
@@ -52,6 +53,12 @@
               h === 'images-amazon.com' || h.endsWith('.images-amazon.com')) &&
              u.pathname.includes('/images/');
     } catch (_) { return false; }
+  }
+
+  function imageSource(img) {
+    return ['src', 'data-src', 'data-a-lazy-src']
+      .map(name => img.getAttribute(name))
+      .find(src => isValidImageUrl(src) && !/\/(?:transparent[-_\w]*|pixel|spacer|blank|loading|placeholder)\./i.test(src));
   }
 
   function dedupe(arr) {
@@ -243,19 +250,25 @@
     try {
       const hiResSet = [];
 
-      // Method A: data-a-dynamic-image JSON map
-      const landingImg = document.querySelector('#landingImage, #imgTagWrapperId img');
+      const currentImage = img => {
+        const owner = img.closest('[data-asin]')?.dataset.asin?.toUpperCase();
+        return (!owner || owner === asin) && visible(img);
+      };
+      // Prefer the rendered image when a variant switch leaves old metadata.
+      const landingImg = Array.from(document.querySelectorAll('#landingImage, #imgTagWrapperId img')).find(currentImage);
       if (landingImg) {
-        const dynData = landingImg.getAttribute('data-a-dynamic-image');
-        if (dynData) {
+        let src = imageSource(landingImg);
+        if (!src) {
           try {
-            const map = JSON.parse(dynData);
-            const best = Object.entries(map).sort((a, b) => b[1][0] - a[1][0])[0];
-            if (best) hiResSet.push(toHiRes(best[0]));
+            const map = JSON.parse(landingImg.getAttribute('data-a-dynamic-image') || '{}');
+            src = Object.entries(map).filter(([url]) => isValidImageUrl(url))
+              .sort((a, b) => b[1][0] - a[1][0])[0]?.[0];
           } catch (_) {}
         }
-        const oldHires = landingImg.getAttribute('data-old-hires');
-        if (oldHires) hiResSet.push(toHiRes(oldHires));
+        if (src) hiResSet.push(toHiRes(src));
+        else if (landingImg.closest('[data-asin]')?.dataset.asin?.toUpperCase() === asin) {
+          hiResSet.push(toHiRes(landingImg.getAttribute('data-old-hires')));
+        }
       }
 
       // Method B: Alt thumbnail images -> hi-res
@@ -263,31 +276,25 @@
         '#altImages li.item img, #altImages .a-button-thumbnail img, .imageThumbnail img'
       );
       altImgEls.forEach(img => {
-        const src = img.getAttribute('src') || img.getAttribute('data-src') || '';
+        if (!currentImage(img)) return;
+        const src = imageSource(img);
         if (isValidImageUrl(src)) hiResSet.push(toHiRes(src));
       });
 
-      // Method C: Parse colorImages from inline scripts (most reliable)
-      try {
-        const scripts = Array.from(document.querySelectorAll('script:not([src])'));
-        for (const s of scripts) {
-          const text = s.textContent || '';
-          if (text.includes("'colorImages'") || text.includes('"colorImages"')) {
-            const match = text.match(/'colorImages'\s*:\s*(\{[\s\S]+?\})\s*,\s*'colorAsin'/);
-            if (match) {
-              try {
-                const obj = JSON.parse(match[1]);
-                const initial = obj.initial || [];
-                initial.forEach(item => {
-                  if (item.hiRes) hiResSet.push(toHiRes(item.hiRes));
-                  else if (item.large) hiResSet.push(toHiRes(item.large));
-                });
-                break;
-              } catch (_) {}
-            }
+      // Inline initial images can still describe the previous child.
+      for (const script of document.querySelectorAll('script:not([src])')) {
+        const match = script.textContent.match(/['"]colorImages['"]\s*:\s*(\{[\s\S]+?\})\s*,\s*['"]colorAsin['"]/);
+        if (!match) continue;
+        try {
+          const groups = JSON.parse(match[1]);
+          for (const item of groups[asin] || groups.initial || []) {
+            const owner = item.asin || (groups[asin] ? asin : '');
+            if (owner.toUpperCase() !== asin) continue;
+            const src = [item.hiRes, item.large].find(isValidImageUrl);
+            if (src) hiResSet.push(toHiRes(src));
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
 
       result.mainImages = dedupe(hiResSet.filter(isValidImageUrl));
 
@@ -298,15 +305,14 @@
       );
       if (aplusRoot) {
         aplusRoot.querySelectorAll('img').forEach(img => {
-          const src = img.getAttribute('src') || img.getAttribute('data-src') ||
-                      img.getAttribute('data-a-lazy-src') || '';
+          const src = imageSource(img);
           if (src && isValidImageUrl(src)) aplusUrls.push(toHiRes(src));
         });
       }
       // Fallback: broader A+ selectors
       if (aplusUrls.length === 0) {
         document.querySelectorAll('#productDescription img, .aplus-module img').forEach(img => {
-          const src = img.getAttribute('src') || img.getAttribute('data-src') || '';
+          const src = imageSource(img);
           if (src && isValidImageUrl(src)) aplusUrls.push(toHiRes(src));
         });
       }

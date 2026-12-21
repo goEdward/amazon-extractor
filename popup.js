@@ -237,7 +237,7 @@ function applyOpenTabsScanState(state) {
   if (state.status === 'done') {
     const skippedText = state.skippedUnavailable ? `，跳过 ${state.skippedUnavailable} 个休眠/未就绪页` : '';
     progress.style.display = state.total || state.skippedUnavailable ? 'block' : 'none';
-    text.textContent = `✓ 完成，共 ${state.total || results.length} 条${skippedText}`;
+    text.textContent = `${scanSummary(results)}，共 ${state.total || results.length} 条${skippedText}`;
     fill.style.width = '100%';
     if (!results.length) empty.style.display = 'flex';
   } else if (state.status === 'error') {
@@ -465,6 +465,25 @@ function renderResults(panel, results) {
 }
 
 // ── Copy text ─────────────────────────────────────────────────────
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement('textarea');
+    try {
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      return document.execCommand('copy') === true;
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+    }
+  }
+}
+
 document.getElementById('copy-btn').addEventListener('click', async () => {
   const format = document.getElementById('format-select').value;
   const items = getSelectedTextItems();
@@ -472,12 +491,9 @@ document.getElementById('copy-btn').addEventListener('click', async () => {
 
   const text = formatOutput(items, format);
   if (!text.trim()) return;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text; document.body.appendChild(ta); ta.select();
-    document.execCommand('copy'); document.body.removeChild(ta);
+  if (!await copyText(text)) {
+    alert('复制失败，请检查剪贴板权限后重试');
+    return;
   }
   const btn = document.getElementById('copy-btn');
   const label = document.getElementById('copy-label');
@@ -679,12 +695,9 @@ document.getElementById('search-copy-btn').addEventListener('click', async () =>
 
   const text = formatSearchOutput(items, format);
   if (!text.trim()) return;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text; document.body.appendChild(ta); ta.select();
-    document.execCommand('copy'); document.body.removeChild(ta);
+  if (!await copyText(text)) {
+    alert('复制失败，请检查剪贴板权限后重试');
+    return;
   }
   const btn = document.getElementById('search-copy-btn');
   const label = document.getElementById('search-copy-label');
@@ -780,6 +793,11 @@ async function restoreSearchScanState() {
   } catch (_) {}
 }
 
+function scanSummary(tabs) {
+  const failed = tabs.filter(tab => tab.error).length;
+  return failed ? '扫描结束，成功 ' + (tabs.length - failed) + ' 页，失败 ' + failed + ' 页' : '✓ 完成';
+}
+
 function applySearchScanState(state) {
   if (!state) return;
   searchRawItems = Array.isArray(state.items) ? state.items : [];
@@ -796,7 +814,7 @@ function applySearchScanState(state) {
 
   if (state.status === 'error' && !searchRawItems.length) {
     progress.style.display = 'block';
-    progressText.textContent = `扫描失败：${state.error || '未知错误'}`;
+    progressText.textContent = `${searchLastMeta.tabs.some(t => t.error) ? scanSummary(searchLastMeta.tabs) : '扫描失败'}：${state.error || '未知错误'}`;
     progressFill.style.width = '100%';
     document.getElementById('results-search').style.display = 'none';
     emptyText.textContent = state.error || '未提取到搜索结果';
@@ -811,7 +829,7 @@ function applySearchScanState(state) {
     const querySuffix = queries.length ? `（${truncate(queries.join(' / '), 34)}）` : '';
     const spCount = searchRawItems.filter(i => i.isSponsored).length;
     progress.style.display = 'block';
-    progressText.textContent = `✓ 完成，共扫到 ${searchRawItems.length} 条${spCount ? `（含 ${spCount} 条广告）` : ''}${querySuffix}`;
+    progressText.textContent = `${scanSummary(searchLastMeta.tabs)}，共扫到 ${searchRawItems.length} 条${spCount ? `（含 ${spCount} 条广告）` : ''}${querySuffix}`;
     progressFill.style.width = '100%';
     renderSearchResults();
   } else if (state.status === 'done') {

@@ -36,12 +36,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-async function startOpenTabsScan() {
-  const current = await getOpenTabsScanState();
-  if (current && current.status === 'running' && openTabsScanPromise) {
-    return current;
-  }
+let scanStarting = null;
+function startOpenTabsScan() {
+  if (scanStarting) return scanStarting;
+  if (openTabsScanPromise) return getOpenTabsScanState();
+  scanStarting = initializeScan().finally(() => { scanStarting = null; });
+  return scanStarting;
+}
 
+async function initializeScan() {
   const initial = {
     status: 'running',
     type: 'open_tabs',
@@ -71,11 +74,12 @@ async function startOpenTabsScan() {
 }
 
 async function getOpenTabsScanState() {
+  if (scanStarting) return scanStarting;
   const data = await chrome.storage.local.get(OPEN_TABS_SCAN_KEY);
   const state = data[OPEN_TABS_SCAN_KEY];
   // A service-worker restart destroys the in-memory job promise. Do not leave
   // the popup permanently attached to a persisted "running" state.
-  if (state && state.status === 'running' && !openTabsScanPromise) {
+  if (state && state.status === 'running' && !openTabsScanPromise && !scanStarting) {
     const interrupted = {
       ...state,
       status: 'error',
@@ -126,7 +130,7 @@ async function runOpenTabsScanJob() {
   // must never wake a page or wait indefinitely for a tab that is not ready.
   await runWithConcurrency(amazonTabs, 3, async (tab, index) => {
     const data = await withTimeout(
-      extractOpenTabTextFast(tab),
+      job => extractOpenTabTextFast(tab, job),
       TAB_EXTRACTION_TIMEOUT_MS,
       `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），已跳过`
     );
@@ -245,7 +249,7 @@ async function scanSearchTabs(tabIds) {
     }
 
     const data = await withTimeout(
-      injectAndExtract(tab.id, 'search'),
+      job => injectAndExtract(tab.id, 'search', job),
       TAB_EXTRACTION_TIMEOUT_MS,
       `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），已跳过`
     );
@@ -413,15 +417,17 @@ async function downloadImages(urls, asin, prefix) {
 }
 
 // ── Core injection ───────────────────────────────────────────────────────────
-async function injectAndExtract(tabId, mode = 'text') {
+async function injectAndExtract(tabId, mode = 'text', job) {
   try {
     await ensureTabReady(tabId);
+    if (expired(job)) return;
     // Inject mode flag first
     await chrome.scripting.executeScript({
       target: { tabId },
       func: (m) => { window.__amazonExtractMode = m; },
       args: [mode]
     });
+    if (expired(job)) return;
     const res = await chrome.scripting.executeScript({
       target: { tabId },
       files: ['content.js']
@@ -434,14 +440,14 @@ async function injectAndExtract(tabId, mode = 'text') {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-async function extractOpenTabTextFast(tab) {
-  let data = await injectAndExtract(tab.id, 'text');
-  if (!needsTextRetry(data)) return data;
-
-  await prepareTextPage(tab.id);
+async function extractOpenTabTextFast(tab, job) {
+  const data = await injectAndExtract(tab.id, 'text', job);
+  if (expired(job) || !needsTextRetry(data)) return data;
+  await prepareTextPage(tab.id, job?.deadline);
+  if (expired(job)) return data;
   await sleep(350);
-  data = await injectAndExtract(tab.id, 'text');
-  return data;
+  if (expired(job)) return data;
+  return injectAndExtract(tab.id, 'text', job);
 }
 
 function needsTextRetry(data) {
@@ -481,12 +487,26 @@ function isTabReadyForScan(tab) {
   return Boolean(tab && !tab.discarded && !tab.frozen && tab.status === 'complete');
 }
 
-function withTimeout(promise, timeoutMs, message) {
+function expired(job) {
+  return job && (job.cancelled || Date.now() >= job.deadline);
+}
+
+async function withTimeout(run, timeoutMs, message) {
+  const job = { deadline: Date.now() + timeoutMs, cancelled: false };
+  const failure = { error: message, title: '', bullets: [] };
   let timer;
   const timeout = new Promise(resolve => {
-    timer = setTimeout(() => resolve({ error: message, title: '', bullets: [] }), timeoutMs);
+    timer = setTimeout(() => {
+      job.cancelled = true;
+      resolve(failure);
+    }, timeoutMs);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  try {
+    const result = await Promise.race([run(job), timeout]);
+    return expired(job) ? failure : result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -500,11 +520,12 @@ async function runWithConcurrency(items, limit, worker) {
   await Promise.all(runners);
 }
 
-async function prepareTextPage(tabId) {
+async function prepareTextPage(tabId, deadline = Number.MAX_SAFE_INTEGER) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: async () => {
+      args: [deadline],
+      func: async (until) => {
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         const aboutItemRe = /about this item|info zu diesem artikel|à propos de cet article|a propos de cet article|acerca de este producto|sobre este art[ií]culo|informazioni su questo articolo|informazioni su questo prodotto|over dit item|om denna artikel|o tym produkcie|حول هذا المنتج|इस आइटम के बारे में|この商品について|关于此商品|關於此商品/i;
         const findAboutHeading = () => Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, legend, span, div'))
@@ -520,6 +541,7 @@ async function prepareTextPage(tabId) {
         const target = root || findAboutHeading();
 
         if (target) {
+          if (Date.now() >= until) return;
           target.scrollIntoView({ block: 'center', inline: 'nearest' });
           await sleep(400);
           return;
@@ -527,6 +549,7 @@ async function prepareTextPage(tabId) {
 
         const maxY = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) - window.innerHeight;
         for (const ratio of [0.2, 0.4, 0.6]) {
+          if (Date.now() >= until) return;
           window.scrollTo({ top: Math.max(0, maxY * ratio), behavior: 'instant' });
           await sleep(250);
           if (document.querySelector('#feature-bullets, #featurebullets_feature_div, [data-feature-name="featurebullets"]') || findAboutHeading()) {
