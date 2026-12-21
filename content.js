@@ -6,8 +6,28 @@
   // ── Shared helpers ───────────────────────────────────────────────
 
   function getAsin() {
-    const m = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/);
-    return m ? m[1] : '';
+    const path = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1].toUpperCase();
+    const valid = v => /^[a-z0-9]{10}$/i.test(v || '') ? v.toUpperCase() : '';
+    function visible(el) {
+      for (; el; el = el.parentElement) {
+        const style = window.getComputedStyle(el);
+        if (el.matches('[hidden],.aok-hidden,.a-hidden') || style.display === 'none' || style.visibility === 'hidden') return false;
+      }
+      return true;
+    }
+    const boxes = new Set(), selected = new Set();
+    for (const input of document.querySelectorAll('#addToCart input[name="ASIN" i],#buybox input[name="ASIN" i],#buyNow input[name="ASIN" i],form[action*="add-to-cart"] input[name="ASIN" i]')) {
+      if (!input.matches(':disabled') && valid(input.value) && visible(input.parentElement)) boxes.add(valid(input.value));
+    }
+    for (const el of document.querySelectorAll(':is(#twister,[id^="variation_"],[id^="inline-twister"]) :is(.swatchSelect,.a-button-selected,[aria-checked=true],[aria-selected=true],option:checked)')) {
+      const card = el.closest('[data-asin],[data-defaultasin]');
+      const value = valid(card?.dataset.asin) || valid(card?.dataset.defaultasin);
+      if (value && visible(card)) selected.add(value);
+    }
+    const input = [...document.querySelectorAll('#ASIN')].find(el => !el.matches(':disabled') && valid(el.value) && visible(el.parentElement));
+    const current = [...boxes][0] || valid(input?.value);
+    if (boxes.size > 1 || selected.size > 1 || (current && selected.size && !selected.has(current))) return '';
+    return current || [...selected][0] || path || '';
   }
 
   // Convert any Amazon image URL to highest-res version
@@ -510,6 +530,9 @@
 
   // Dispatch by injected mode variable
   const mode = window.__amazonExtractMode || 'text';
+  if (mode !== 'search' && !getAsin()) return {
+    error: '变体标识冲突或缺失，请待商品页刷新后重试', asin: '', mainImages: [], aplusImages: [], bullets: []
+  };
   if (mode === 'images') return extractImages();
   if (mode === 'search') return extractSearchResults();
   return extractTextData();

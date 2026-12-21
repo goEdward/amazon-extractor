@@ -395,18 +395,21 @@ async function extractImagesFromActiveTab() {
 // ── Download images to disk ──────────────────────────────────────────────────
 async function downloadImages(urls, asin, prefix) {
   const folder = asin ? `Amazon_${asin}` : 'Amazon_images';
-  let count = 0;
+  let attempted = 0, downloaded = 0;
   for (const url of urls) {
+    attempted++;
     try {
       const ext = url.split('.').pop().split('?')[0] || 'jpg';
-      const filename = `${folder}/${prefix}_${String(++count).padStart(2, '0')}.${ext}`;
-      await chrome.downloads.download({ url, filename, saveAs: false });
+      const filename = `${folder}/${prefix}_${String(attempted).padStart(2, '0')}.${ext}`;
+      const id = await chrome.downloads.download({ url, filename, saveAs: false });
+      if (!Number.isInteger(id) || id < 0) throw Error("Missing download ID");
+      downloaded++;
       await sleep(200); // slight throttle
     } catch (e) {
       console.error('Download error:', e, url);
     }
   }
-  return { downloaded: count };
+  return { attempted, downloaded, failed: attempted - downloaded };
 }
 
 // ── Core injection ───────────────────────────────────────────────────────────

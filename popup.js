@@ -1,4 +1,4 @@
-// popup.js — v2.1.0
+// popup.js — v2.1.1
 
 let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
@@ -319,7 +319,8 @@ document.getElementById('btn-download-imgs').addEventListener('click', async () 
       asin: imgData.asin || '',
       prefix
     });
-    btn.textContent = `✓ 已发起 ${res.downloaded} 个下载`;
+    if (res.error) throw Error(res.error);
+    btn.textContent = res.failed ? `已发起 ${res.downloaded}/${res.attempted}，失败 ${res.failed}` : `✓ 已发起 ${res.downloaded} 个下载`;
     setTimeout(() => {
       btn.disabled = false;
       btn.innerHTML = '⬇ 下载选中图片';

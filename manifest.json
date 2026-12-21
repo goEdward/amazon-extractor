@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Amazon 内容提取器",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "批量提取亚马逊商品标题、五点描述、主图副图、A+图片及搜索结果页标题/ASIN",
   "permissions": [
     "activeTab",
