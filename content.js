@@ -17,17 +17,26 @@
     const path = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1].toUpperCase();
     const valid = v => /^[a-z0-9]{10}$/i.test(v || '') ? v.toUpperCase() : '';
     const boxes = new Set(), selected = new Set();
-    for (const input of document.querySelectorAll('#addToCart input[name="ASIN" i],#buybox input[name="ASIN" i],#buyNow input[name="ASIN" i],form[action*="add-to-cart"] input[name="ASIN" i]')) {
+    const groups = new Map();
+    for (const input of document.querySelectorAll('#addToCart input[name="ASIN" i],#buybox input[name="ASIN" i],#buyNow input[name="ASIN" i],#desktop_buybox input[name="ASIN" i],#buybox_feature_div form[action*="add-to-cart"] input[name="ASIN" i],#qualifiedBuybox form[action*="add-to-cart"] input[name="ASIN" i]')) {
       if (!input.matches(':disabled') && valid(input.value) && visible(input.parentElement)) boxes.add(valid(input.value));
     }
     for (const el of document.querySelectorAll(':is(#twister,[id^="variation_"],[id^="inline-twister"]) :is(.swatchSelect,.a-button-selected,[aria-checked=true],[aria-selected=true],option:checked)')) {
       const card = el.closest('[data-asin],[data-defaultasin]');
       const value = valid(card?.dataset.asin) || valid(card?.dataset.defaultasin);
-      if (value && visible(card)) selected.add(value);
+      if (!value || !visible(card)) continue;
+      selected.add(value);
+      const group = card.closest('[id^="variation_"],[id^="inline-twister-row-"],#twister') || card;
+      if (!groups.has(group)) groups.set(group, new Set());
+      groups.get(group).add(value);
     }
     const input = [...document.querySelectorAll('#ASIN')].find(el => !el.matches(':disabled') && valid(el.value) && visible(el.parentElement));
     const current = [...boxes][0] || valid(input?.value);
-    if (boxes.size > 1 || selected.size > 1 || (current && selected.size && !selected.has(current))) return '';
+    const sameGroupConflict = Array.from(groups.values()).some(set => set.size > 1);
+    const multiDimAligned = groups.size > 1 && current === path;
+    if (boxes.size > 1 || sameGroupConflict) return '';
+    if (current && selected.size && !selected.has(current) && !multiDimAligned) return '';
+    if (!current && selected.size > 1) return '';
     return current || [...selected][0] || path || '';
   }
 
@@ -281,19 +290,61 @@
         if (isValidImageUrl(src)) hiResSet.push(toHiRes(src));
       });
 
-      // Inline initial images can still describe the previous child.
-      for (const script of document.querySelectorAll('script:not([src])')) {
-        const match = script.textContent.match(/['"]colorImages['"]\s*:\s*(\{[\s\S]+?\})\s*,\s*['"]colorAsin['"]/);
-        if (!match) continue;
-        try {
-          const groups = JSON.parse(match[1]);
-          for (const item of groups[asin] || groups.initial || []) {
-            const owner = item.asin || (groups[asin] ? asin : '');
-            if (owner.toUpperCase() !== asin) continue;
-            const src = [item.hiRes, item.large].find(isValidImageUrl);
-            if (src) hiResSet.push(toHiRes(src));
+      function parseJsonObjectAfter(text, keyRe) {
+        const m = keyRe.exec(text);
+        if (!m) return null;
+        let idx = m.index + m[0].length;
+        while (idx < text.length && /\s/.test(text[idx])) idx++;
+        if (text[idx] !== '{') return null;
+        let depth = 0, inStr = false, quote = '', esc = false;
+        for (let i = idx; i < text.length; i++) {
+          const ch = text[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === quote) inStr = false;
+          } else if (ch === '"' || ch === "'") {
+            inStr = true;
+            quote = ch;
+          } else if (ch === '{') {
+            depth++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              try { return JSON.parse(text.slice(idx, i + 1)); } catch (_) { return null; }
+            }
           }
-        } catch (_) {}
+        }
+        return null;
+      }
+
+      // Inline initial images can still describe the previous child after a variant switch.
+      const pathAsin = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1].toUpperCase() || '';
+      for (const script of document.querySelectorAll('script:not([src])')) {
+        const text = script.textContent || '';
+        const groups = parseJsonObjectAfter(text, /['"]colorImages['"]\s*:/);
+        if (!groups || typeof groups !== 'object') continue;
+        let matchedKey = Array.isArray(groups[asin]) ? asin : '';
+        if (!matchedKey) {
+          const colorMap = parseJsonObjectAfter(text, /['"]color(?:To)?Asin['"]\s*:/);
+          if (colorMap && typeof colorMap === 'object') {
+            for (const [colorName, meta] of Object.entries(colorMap)) {
+              const mapped = typeof meta === 'string' ? meta : (meta && meta.asin);
+              if (mapped && String(mapped).toUpperCase() === asin && Array.isArray(groups[colorName])) {
+                matchedKey = colorName;
+                break;
+              }
+            }
+          }
+        }
+        const items = matchedKey
+          ? groups[matchedKey]
+          : (asin && asin === pathAsin && Array.isArray(groups.initial) ? groups.initial : []);
+        for (const item of items) {
+          if (item && item.asin && String(item.asin).toUpperCase() !== asin) continue;
+          const src = [item && item.hiRes, item && item.large].find(isValidImageUrl);
+          if (src) hiResSet.push(toHiRes(src));
+        }
       }
 
       result.mainImages = dedupe(hiResSet.filter(isValidImageUrl));

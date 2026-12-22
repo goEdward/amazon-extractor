@@ -4,6 +4,7 @@ let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
 let currentPanel = 'scan';
 let scanPollTimer = null;
+let lastScanRenderKey = '';
 // Image state
 let imgData = { mainImages: [], aplusImages: [], asin: '' };
 let selectedMainIdxs = new Set();
@@ -23,6 +24,24 @@ let searchLastMeta = { tabs: [], error: null };
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+
+let noticeTimer = null;
+function showNotice(message) {
+  const bar = document.getElementById('popup-notice');
+  const text = document.getElementById('popup-notice-text');
+  if (!bar || !text) return;
+  text.textContent = String(message || '操作失败，请重试');
+  bar.classList.add('visible');
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(clearNotice, 6000);
+}
+function clearNotice() {
+  const bar = document.getElementById('popup-notice');
+  if (bar) bar.classList.remove('visible');
+  if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
+}
+const noticeCloseBtn = document.getElementById('popup-notice-close');
+if (noticeCloseBtn) noticeCloseBtn.addEventListener('click', clearNotice);
 
 async function sendBackgroundMessage(message) {
   try {
@@ -44,6 +63,7 @@ async function sendBackgroundMessage(message) {
 // ── Top tab switching ─────────────────────────────────────────────
 document.querySelectorAll('.tab-btn').forEach(btn => {
   btn.addEventListener('click', () => {
+    clearNotice();
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
@@ -79,22 +99,33 @@ document.querySelectorAll('.sub-tab').forEach(btn => {
 
 // ── Scan open tabs (text) ─────────────────────────────────────────
 document.getElementById('btn-scan').addEventListener('click', async () => {
+  clearNotice();
   setLoading('scan', true);
   clearResults('scan');
+  lastScanRenderKey = '';
   document.getElementById('empty-scan').style.display = 'none';
   try {
     const state = await sendBackgroundMessage({ action: 'startOpenTabsScan' });
+    if (state && state.error && !state.status) {
+      applyOpenTabsScanState({ status: 'error', error: state.error, results: [] });
+      return;
+    }
     applyOpenTabsScanState(state);
-    startScanPolling();
-  } catch (e) { alert('提取失败：' + e.message); }
+    if (state && state.status === 'running') startScanPolling();
+  } catch (e) {
+    stopScanPolling();
+    setLoading('scan', false);
+    showNotice('提取失败：' + e.message);
+  }
 });
 
 // ── URL extraction (text) ─────────────────────────────────────────
 document.getElementById('btn-extract-url').addEventListener('click', async () => {
+  clearNotice();
   const raw = document.getElementById('url-input').value.trim();
-  if (!raw) { alert('请输入至少一个亚马逊商品链接'); return; }
+  if (!raw) { showNotice('请输入至少一个亚马逊商品链接'); return; }
   const urls = raw.split('\n').map(u => u.trim()).filter(Boolean);
-  if (!urls.length) { alert('未识别到有效链接'); return; }
+  if (!urls.length) { showNotice('未识别到有效链接'); return; }
 
   setLoading('url', true);
   clearResults('url');
@@ -110,7 +141,8 @@ document.getElementById('btn-extract-url').addEventListener('click', async () =>
     pf.style.width = `${Math.round((i / urls.length) * 100)}%`;
     try {
       const res = await sendBackgroundMessage({ action: 'extractFromUrls', urls: [urls[i]], mode: 'text' });
-      if (res && res[0]) results.push(res[0]);
+      if (Array.isArray(res) && res[0]) results.push(res[0]);
+      else results.push({ url: urls[i], error: (res && res.error) || '后台返回结果为空', title: '', bullets: [] });
     } catch (e) {
       results.push({ url: urls[i], error: e.message, title: '', bullets: [] });
     }
@@ -124,13 +156,14 @@ document.getElementById('btn-extract-url').addEventListener('click', async () =>
 
 // ── Image extraction from active tab ────────────────────────────
 document.getElementById('btn-scan-images').addEventListener('click', async () => {
+  clearNotice();
   setImgLoading(true);
   resetImageGrids();
   try {
     const data = await sendBackgroundMessage({ action: 'extractImagesFromActiveTab' });
     if (data.error) {
-      alert(data.error);
       setImgLoading(false);
+      showNotice(data.error);
       return;
     }
     imgData = data;
@@ -141,7 +174,7 @@ document.getElementById('btn-scan-images').addEventListener('click', async () =>
       data.mainImages.length ? `(${data.mainImages.length})` : '';
     document.getElementById('aplus-count').textContent =
       data.aplusImages.length ? `(${data.aplusImages.length})` : '';
-  } catch (e) { alert('提取失败：' + e.message); }
+  } catch (e) { showNotice('提取失败：' + e.message); }
   finally { setImgLoading(false); }
 });
 
@@ -174,10 +207,14 @@ function renderImageGrid(type, urls) {
     selectedSet.add(idx);
 
     tile.innerHTML = `
-      <img src="${escapeHtml(url)}" loading="lazy" onerror="this.parentElement.style.opacity='0.3'">
+      <img src="${escapeHtml(url)}" loading="lazy">
       <div class="tile-check">✓</div>
       <div class="tile-idx">${idx + 1}</div>
     `;
+    const imgEl = tile.querySelector('img');
+    if (imgEl) {
+      imgEl.addEventListener('error', () => { tile.style.opacity = '0.3'; });
+    }
 
     tile.addEventListener('click', () => {
       if (selectedSet.has(idx)) {
@@ -208,17 +245,22 @@ async function restoreOpenTabsScanState() {
 
 function applyOpenTabsScanState(state) {
   if (!state) return;
+  if (state.error && !state.status) {
+    state = { ...state, status: 'error', results: Array.isArray(state.results) ? state.results : [] };
+  }
 
-  const results = state.results || [];
+  const results = Array.isArray(state.results) ? state.results : [];
   const progress = document.getElementById('progress-scan');
   const text = document.getElementById('progress-text-scan');
   const fill = document.getElementById('progress-fill-scan');
   const empty = document.getElementById('empty-scan');
+  const renderKey = `${state.status || ''}|${state.completed || 0}|${state.total || 0}|${results.length}|${state.updatedAt || ''}|${state.error || ''}`;
 
-  if (results.length) {
+  if (results.length && renderKey !== lastScanRenderKey) {
     renderResults('scan', results);
     empty.style.display = 'none';
   }
+  lastScanRenderKey = renderKey;
 
   if (state.status === 'running') {
     setLoading('scan', true);
@@ -305,8 +347,9 @@ function resetImageGrids() {
 
 // ── Download images ───────────────────────────────────────────────
 document.getElementById('btn-download-imgs').addEventListener('click', async () => {
+  clearNotice();
   const { urls, prefix } = getSelectedImageUrls();
-  if (!urls.length) { alert('请先选择图片'); return; }
+  if (!urls.length) { showNotice('请先选择图片'); return; }
 
   const btn = document.getElementById('btn-download-imgs');
   btn.disabled = true;
@@ -326,7 +369,7 @@ document.getElementById('btn-download-imgs').addEventListener('click', async () 
       btn.innerHTML = '⬇ 下载选中图片';
     }, 2500);
   } catch (e) {
-    alert('下载失败：' + e.message);
+    showNotice('下载失败：' + e.message);
     btn.disabled = false;
     btn.innerHTML = '⬇ 下载选中图片';
   }
@@ -334,14 +377,16 @@ document.getElementById('btn-download-imgs').addEventListener('click', async () 
 
 // ── Copy image URLs ───────────────────────────────────────────────
 document.getElementById('btn-copy-img-url').addEventListener('click', async () => {
+  clearNotice();
   const { urls } = getSelectedImageUrls();
-  if (!urls.length) { alert('请先选择图片'); return; }
-  try {
-    await navigator.clipboard.writeText(urls.join('\n'));
-    const btn = document.getElementById('btn-copy-img-url');
-    btn.textContent = '✓ 已复制';
-    setTimeout(() => { btn.textContent = '复制链接'; }, 2000);
-  } catch (e) { alert('复制失败：' + e.message); }
+  if (!urls.length) { showNotice('请先选择图片'); return; }
+  if (!await copyText(urls.join('\n'))) {
+    showNotice('复制失败，请检查剪贴板权限后重试');
+    return;
+  }
+  const btn = document.getElementById('btn-copy-img-url');
+  btn.textContent = '✓ 已复制';
+  setTimeout(() => { btn.textContent = '复制链接'; }, 2000);
 });
 
 function getSelectedImageUrls() {
@@ -455,6 +500,12 @@ function renderResults(panel, results) {
         card.classList.toggle('selected', cb.checked);
         updateBottomBar();
       });
+      card.querySelector('.card-header').addEventListener('click', e => {
+        if (cb.disabled || e.target === cb || (toggleBtn && toggleBtn.contains(e.target))) return;
+        cb.checked = !cb.checked;
+        card.classList.toggle('selected', cb.checked);
+        updateBottomBar();
+      });
     }
     wrap.appendChild(card);
   });
@@ -485,14 +536,15 @@ async function copyText(text) {
 }
 
 document.getElementById('copy-btn').addEventListener('click', async () => {
+  clearNotice();
   const format = document.getElementById('format-select').value;
   const items = getSelectedTextItems();
-  if (!items.length) { alert('请至少选择一条商品'); return; }
+  if (!items.length) { showNotice('请至少选择一条商品'); return; }
 
   const text = formatOutput(items, format);
   if (!text.trim()) return;
   if (!await copyText(text)) {
-    alert('复制失败，请检查剪贴板权限后重试');
+    showNotice('复制失败，请检查剪贴板权限后重试');
     return;
   }
   const btn = document.getElementById('copy-btn');
@@ -658,11 +710,12 @@ document.getElementById('search-tabs-none').addEventListener('click', () => {
 });
 
 document.getElementById('btn-scan-search').addEventListener('click', async () => {
+  clearNotice();
   const tabIds = openSearchTabs
     .filter(tab => tab.ready && selectedSearchTabIds.has(tab.id))
     .map(tab => tab.id);
   if (!tabIds.length) {
-    alert('请先勾选至少一个已就绪的亚马逊搜索结果标签页');
+    showNotice('请先勾选至少一个已就绪的亚马逊搜索结果标签页');
     return;
   }
 
@@ -682,21 +735,22 @@ document.getElementById('btn-scan-search').addEventListener('click', async () =>
   } catch (e) {
     progressText.textContent = `扫描失败：${e.message}`;
     progressFill.style.width = '100%';
-    alert('提取失败：' + e.message);
+    showNotice('提取失败：' + e.message);
   } finally {
     setSearchLoading(false);
   }
 });
 
 document.getElementById('search-copy-btn').addEventListener('click', async () => {
+  clearNotice();
   const format = document.getElementById('search-format-select').value;
   const items = getSelectedSearchItems();
-  if (!items.length) { alert('请至少选择一条搜索结果'); return; }
+  if (!items.length) { showNotice('请至少选择一条搜索结果'); return; }
 
   const text = formatSearchOutput(items, format);
   if (!text.trim()) return;
   if (!await copyText(text)) {
-    alert('复制失败，请检查剪贴板权限后重试');
+    showNotice('复制失败，请检查剪贴板权限后重试');
     return;
   }
   const btn = document.getElementById('search-copy-btn');

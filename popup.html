@@ -4,8 +4,6 @@
 <meta charset="UTF-8">
 <title>Amazon 提取器</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+SC:wght@400;500;700&display=swap');
-
   :root {
     --bg: #0d0f12;
     --surface: #161a20;
@@ -19,8 +17,8 @@
     --blue: #3498db;
     --text: #e8eaed;
     --muted: #6b7585;
-    --mono: 'JetBrains Mono', monospace;
-    --sans: 'Noto Sans SC', sans-serif;
+    --mono: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -45,6 +43,21 @@
   .tab-btn.active { color: var(--accent); }
   .tab-btn.active::after { content: ''; position: absolute; bottom: 0; left: 15%; right: 15%; height: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
   .tab-btn:hover { color: var(--text); }
+
+  /* Inline notice banner (replaces blocking alert modals) */
+  .notice-bar {
+    display: none; align-items: flex-start; gap: 8px;
+    padding: 8px 14px; font-size: 11.5px; line-height: 1.45;
+    background: rgba(231,76,60,0.14); border-bottom: 1px solid rgba(231,76,60,0.4);
+    color: #ff9a91; flex-shrink: 0;
+  }
+  .notice-bar.visible { display: flex; }
+  .notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .notice-close {
+    background: none; border: none; color: inherit; opacity: 0.8;
+    cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; flex-shrink: 0;
+  }
+  .notice-close:hover { opacity: 1; }
 
   .content { flex: 1 1 auto; min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding-bottom: 0; }
   .content.has-bottom-bar { padding-bottom: 64px; }
@@ -226,6 +239,11 @@
   <button class="tab-btn" data-tab="url">🔗 输入链接</button>
   <button class="tab-btn" data-tab="images">🖼 图片提取</button>
   <button class="tab-btn" data-tab="search">🔎 搜索页</button>
+</div>
+
+<div class="notice-bar" id="popup-notice" role="alert">
+  <span class="notice-text" id="popup-notice-text"></span>
+  <button class="notice-close" id="popup-notice-close" title="关闭提示">×</button>
 </div>
 
 <div class="content">

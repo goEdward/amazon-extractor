@@ -4,6 +4,8 @@ const OPEN_TABS_SCAN_KEY = 'amazonExtractor.openTabsScan';
 const SEARCH_SCAN_KEY = 'amazonExtractor.searchScan';
 const TAB_EXTRACTION_TIMEOUT_MS = 10000;
 let openTabsScanPromise = null;
+let scanStateWriteChain = Promise.resolve();
+const tabInjectionLocks = new Map();
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   let task;
@@ -100,8 +102,12 @@ async function getOpenTabsScanState() {
   };
 }
 
-async function setOpenTabsScanState(state) {
-  await chrome.storage.local.set({ [OPEN_TABS_SCAN_KEY]: state });
+function setOpenTabsScanState(state) {
+  const write = scanStateWriteChain.then(() =>
+    chrome.storage.local.set({ [OPEN_TABS_SCAN_KEY]: state })
+  );
+  scanStateWriteChain = write.catch(() => {});
+  return write;
 }
 
 async function runOpenTabsScanJob() {
@@ -383,27 +389,58 @@ async function extractImagesFromActiveTab() {
       return { error: '当前标签页不是亚马逊商品页面', mainImages: [], aplusImages: [] };
     }
     await ensureTabReady(tab.id);
-    // A+ content is lazy-loaded; scroll to trigger it, then extract
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' })
-    });
-    await sleep(1200);
-    const data = await injectAndExtract(tab.id, 'images');
-    return data;
+    // A+ content is lazy-loaded; scroll to trigger it, then restore scroll position.
+    let savedScroll = null;
+    try {
+      const [pos] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const prev = { x: window.scrollX, y: window.scrollY };
+          window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' });
+          return prev;
+        }
+      });
+      savedScroll = pos && pos.result ? pos.result : null;
+      await sleep(1200);
+      const data = await withTimeout(
+        job => injectAndExtract(tab.id, 'images', job),
+        TAB_EXTRACTION_TIMEOUT_MS,
+        `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），请重试`
+      );
+      return data;
+    } finally {
+      if (savedScroll) {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: (x, y) => window.scrollTo({ left: x, top: y, behavior: 'instant' }),
+            args: [savedScroll.x, savedScroll.y]
+          });
+        } catch (_) {}
+      }
+    }
   } catch (e) {
     return { error: e.message, mainImages: [], aplusImages: [] };
   }
 }
 
 // ── Download images to disk ──────────────────────────────────────────────────
+function inferImageExtension(url) {
+  try {
+    const pathname = new URL(url, 'https://m.media-amazon.com').pathname;
+    const match = pathname.match(/\.([a-z0-9]{2,5})$/i);
+    if (match) return match[1].toLowerCase();
+  } catch (_) {}
+  return 'jpg';
+}
+
 async function downloadImages(urls, asin, prefix) {
   const folder = asin ? `Amazon_${asin}` : 'Amazon_images';
   let attempted = 0, downloaded = 0;
   for (const url of urls) {
     attempted++;
     try {
-      const ext = url.split('.').pop().split('?')[0] || 'jpg';
+      const ext = inferImageExtension(url);
       const filename = `${folder}/${prefix}_${String(attempted).padStart(2, '0')}.${ext}`;
       const id = await chrome.downloads.download({ url, filename, saveAs: false });
       if (!Number.isInteger(id) || id < 0) throw Error("Missing download ID");
@@ -417,26 +454,38 @@ async function downloadImages(urls, asin, prefix) {
 }
 
 // ── Core injection ───────────────────────────────────────────────────────────
+function withTabLock(tabId, fn) {
+  const prev = tabInjectionLocks.get(tabId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.finally(() => {
+    if (tabInjectionLocks.get(tabId) === cleanup) tabInjectionLocks.delete(tabId);
+  });
+  tabInjectionLocks.set(tabId, cleanup);
+  return next;
+}
+
 async function injectAndExtract(tabId, mode = 'text', job) {
-  try {
-    await ensureTabReady(tabId);
-    if (expired(job)) return;
-    // Inject mode flag first
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (m) => { window.__amazonExtractMode = m; },
-      args: [mode]
-    });
-    if (expired(job)) return;
-    const res = await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['content.js']
-    });
-    if (res && res[0]) return res[0].result || { error: '提取结果为空' };
-    return { error: '注入失败' };
-  } catch (e) {
-    return { error: `注入错误: ${e.message}` };
-  }
+  return withTabLock(tabId, async () => {
+    try {
+      await ensureTabReady(tabId);
+      if (expired(job)) return;
+      // Inject mode flag first
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (m) => { window.__amazonExtractMode = m; },
+        args: [mode]
+      });
+      if (expired(job)) return;
+      const res = await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['content.js']
+      });
+      if (res && res[0]) return res[0].result || { error: '提取结果为空' };
+      return { error: '注入失败' };
+    } catch (e) {
+      return { error: `注入错误: ${e.message}` };
+    }
+  });
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -562,26 +611,30 @@ async function prepareTextPage(tabId, deadline = Number.MAX_SAFE_INTEGER) {
 }
 
 async function waitForTabLoad(tabId, timeout = 15000) {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab.status === 'complete' && !tab.discarded) return;
-  } catch (_) {
-    return;
-  }
-
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      if (chrome.tabs.onRemoved) chrome.tabs.onRemoved.removeListener(onRemoved);
       resolve();
-    }, timeout);
-    function listener(id, changeInfo) {
-      if (id === tabId && changeInfo.status === 'complete') {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }
+    };
+    const timer = setTimeout(done, timeout);
+    function onUpdated(id, changeInfo) {
+      if (id === tabId && changeInfo.status === 'complete') done();
     }
-    chrome.tabs.onUpdated.addListener(listener);
+    function onRemoved(id) {
+      if (id === tabId) done();
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    if (chrome.tabs.onRemoved) chrome.tabs.onRemoved.addListener(onRemoved);
+    chrome.tabs.get(tabId)
+      .then(tab => {
+        if (!tab || (tab.status === 'complete' && !tab.discarded)) done();
+      })
+      .catch(done);
   });
 }
 
