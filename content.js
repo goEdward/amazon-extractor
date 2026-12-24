@@ -259,6 +259,9 @@
     try {
       const hiResSet = [];
 
+      const pathAsin = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1].toUpperCase() || '';
+      const variant = (asin && asin !== pathAsin) || document.querySelector('#twister, [id^="variation_"], #twister-plus-inline-twister');
+      const owned = img => asin && img.closest('[data-asin]')?.dataset.asin?.toUpperCase() === asin;
       const currentImage = img => {
         const owner = img.closest('[data-asin]')?.dataset.asin?.toUpperCase();
         return (!owner || owner === asin) && visible(img);
@@ -266,8 +269,10 @@
       // Prefer the rendered image when a variant switch leaves old metadata.
       const landingImg = Array.from(document.querySelectorAll('#landingImage, #imgTagWrapperId img')).find(currentImage);
       if (landingImg) {
+        const allowMetadata = !variant || owned(landingImg);
         let src = imageSource(landingImg);
-        if (!src) {
+        if (!allowMetadata && src !== landingImg.getAttribute('src')) src = null;
+        if (!src && allowMetadata) {
           try {
             const map = JSON.parse(landingImg.getAttribute('data-a-dynamic-image') || '{}');
             src = Object.entries(map).filter(([url]) => isValidImageUrl(url))
@@ -275,7 +280,7 @@
           } catch (_) {}
         }
         if (src) hiResSet.push(toHiRes(src));
-        else if (landingImg.closest('[data-asin]')?.dataset.asin?.toUpperCase() === asin) {
+        else if (owned(landingImg)) {
           hiResSet.push(toHiRes(landingImg.getAttribute('data-old-hires')));
         }
       }
@@ -285,7 +290,7 @@
         '#altImages li.item img, #altImages .a-button-thumbnail img, .imageThumbnail img'
       );
       altImgEls.forEach(img => {
-        if (!currentImage(img)) return;
+        if (!currentImage(img) || (variant && !owned(img))) return;
         const src = imageSource(img);
         if (isValidImageUrl(src)) hiResSet.push(toHiRes(src));
       });
@@ -319,7 +324,6 @@
       }
 
       // Inline initial images can still describe the previous child after a variant switch.
-      const pathAsin = window.location.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1].toUpperCase() || '';
       for (const script of document.querySelectorAll('script:not([src])')) {
         const text = script.textContent || '';
         const groups = parseJsonObjectAfter(text, /['"]colorImages['"]\s*:/);
@@ -339,7 +343,7 @@
         }
         const items = matchedKey
           ? groups[matchedKey]
-          : (asin && asin === pathAsin && Array.isArray(groups.initial) ? groups.initial : []);
+          : (asin && !variant && asin === pathAsin && Array.isArray(groups.initial) ? groups.initial : []);
         for (const item of items) {
           if (item && item.asin && String(item.asin).toUpperCase() !== asin) continue;
           const src = [item && item.hiRes, item && item.large].find(isValidImageUrl);

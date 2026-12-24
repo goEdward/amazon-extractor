@@ -195,6 +195,9 @@ async function getSearchScanState() {
   };
 }
 
+let searchGeneration = 0;
+let searchWrite = Promise.resolve();
+
 async function scanSearchTabs(tabIds) {
   const requestedIds = Array.isArray(tabIds)
     ? Array.from(new Set(tabIds.map(id => Number(id)).filter(Number.isInteger)))
@@ -209,6 +212,7 @@ async function scanSearchTabs(tabIds) {
     };
   }
 
+  const generation = ++searchGeneration;
   const perTabResults = new Array(requestedIds.length);
   await runWithConcurrency(requestedIds, 3, async (tabId, index) => {
     let tab;
@@ -298,7 +302,13 @@ async function scanSearchTabs(tabIds) {
     updatedAt: Date.now()
   };
 
-  await chrome.storage.local.set({ [SEARCH_SCAN_KEY]: state });
+  const write = searchWrite.then(async () => {
+    if (generation === searchGeneration) {
+      await chrome.storage.local.set({ [SEARCH_SCAN_KEY]: state });
+    }
+  });
+  searchWrite = write.catch(() => {});
+  await write;
   return state;
 }
 

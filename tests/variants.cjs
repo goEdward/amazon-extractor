@@ -151,3 +151,14 @@ test("popup image grid avoids inline onerror CSP violation and uses non-blocking
   assert.match(dom.window.document.getElementById("popup-notice-text").textContent, /boom/);
   dom.window.close();
 });
+
+test('unowned thumbnails and dynamic metadata cannot leak into a switched gallery', () => {
+  const base = 'https://m.media-amazon.com/images/I/';
+  const {window:w} = new JSDOM('<input id=ASIN value=B000000002><img id=landingImage src="'+base+'loading.gif">' +
+    '<div id=altImages><li class=item><img src="'+base+'old.jpg"></li><li class=item data-asin=B000000002><img src="'+base+'blue.jpg"></li></div>',
+    {url:'https://www.amazon.com/dp/B000000001',runScripts:'outside-only'});
+  w.document.querySelector('#landingImage').dataset.aDynamicImage = JSON.stringify({[base+'old.jpg']:[500,500]});
+  w.__amazonExtractMode = 'images';
+  assert.deepEqual([...w.eval(fs.readFileSync('content.js','utf8')).mainImages], [base+'blue.jpg']);
+  w.close();
+});

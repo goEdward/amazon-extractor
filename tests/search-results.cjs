@@ -321,3 +321,59 @@ test("partial scans report both counts and clipboard fallback checks the result"
   assert.equal(w.document.querySelectorAll('textarea').length, count);
   w.close();
 });
+
+test('slow first search cannot overwrite the latest stored scan', async () => {
+  const {context} = loadBackgroundWithMockChrome([]);
+  let finish;
+  context.chrome.tabs.get = id => id === 1 ? new Promise(resolve => { finish = resolve; }) : Promise.resolve({id});
+  const first = context.scanSearchTabs([1]);
+  const latest = await context.scanSearchTabs([2]);
+  finish({id:1});
+  assert.notDeepEqual((await first).tabs, latest.tabs);
+  assert.deepEqual(await context.getSearchScanState(), latest);
+});
+
+test('popup retains individual selections, retries polling and resumes without another start', async () => {
+  const {window:w} = new JSDOM(fs.readFileSync('popup.html','utf8'), {runScripts:'outside-only'});
+  let poll, starts = 0, fail = false;
+  w.setInterval = fn => { poll = fn; return 1; };
+  w.clearInterval = () => { poll = null; };
+  w.chrome = {runtime:{sendMessage:async msg => {
+    if (msg.action === 'startOpenTabsScan') { starts++; return {status:'running'}; }
+    if (fail) throw Error('offline');
+    return {status:'idle', tabs:[]};
+  }}, storage:{onChanged:{addListener(){}}}};
+  try {
+    w.eval(fs.readFileSync('popup.js','utf8'));
+    await new Promise(setImmediate);
+    const get = selector => w.document.querySelector(selector);
+    const state = {status:'done',tabs:[],items:[{asin:'A',title:'one'}, {asin:'B',title:'two'}]};
+    w.applySearchScanState(state);
+    get('.search-item-checkbox').click();
+    get('#search-include-sponsored').click();
+    w.setSearchExtractMode('asin');
+    assert.equal(get('.search-item-checkbox').checked, false);
+    get('#sel-all-search').click();
+    w.setSearchExtractMode('title');
+    assert.equal(get('.search-item-checkbox').checked, true);
+    get('#desel-search').click();
+    w.setSearchExtractMode('both');
+    assert.equal(get('.search-item-checkbox').checked, false);
+    w.applySearchScanState(state);
+    assert.equal(get('.search-item-checkbox').checked, true);
+    get('#btn-scan').click();
+    await new Promise(setImmediate);
+    fail = true;
+    await poll();
+    assert.ok(poll);
+    await poll();
+    await poll();
+    assert.equal(poll, null);
+    assert.equal(get('#btn-scan').disabled, false);
+    fail = false;
+    get('#btn-scan').click();
+    await new Promise(setImmediate);
+    assert.equal(starts, 1);
+    assert.equal(get('#btn-scan').disabled, false);
+  } finally { w.close(); }
+});

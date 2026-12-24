@@ -4,6 +4,11 @@ let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
 let currentPanel = 'scan';
 let scanPollTimer = null;
+let recoverScan = false;
+let scanVersion = 0;
+let searchVersion = 0;
+// Filtering keeps the original objects, including separate rows with the same ASIN.
+const uncheckedSearchRows = new Set();
 let lastScanRenderKey = '';
 // Image state
 let imgData = { mainImages: [], aplusImages: [], asin: '' };
@@ -101,6 +106,17 @@ document.querySelectorAll('.sub-tab').forEach(btn => {
 document.getElementById('btn-scan').addEventListener('click', async () => {
   clearNotice();
   setLoading('scan', true);
+  ++scanVersion;
+  if (recoverScan) {
+    try {
+      const state = await sendBackgroundMessage({ action: 'getOpenTabsScanState' });
+      if (!state?.status) throw new Error();
+      applyOpenTabsScanState(state);
+    } catch (_) {
+      if (recoverScan) offerScanRecovery();
+    }
+    return;
+  }
   clearResults('scan');
   lastScanRenderKey = '';
   document.getElementById('empty-scan').style.display = 'none';
@@ -111,7 +127,6 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
       return;
     }
     applyOpenTabsScanState(state);
-    if (state && state.status === 'running') startScanPolling();
   } catch (e) {
     stopScanPolling();
     setLoading('scan', false);
@@ -236,15 +251,17 @@ function renderImageGrid(type, urls) {
 }
 
 async function restoreOpenTabsScanState() {
+  const version = scanVersion;
   try {
     const state = await sendBackgroundMessage({ action: 'getOpenTabsScanState' });
-    applyOpenTabsScanState(state);
-    if (state && state.status === 'running') startScanPolling();
+    if (version === scanVersion) applyOpenTabsScanState(state);
   } catch (_) {}
 }
 
 function applyOpenTabsScanState(state) {
   if (!state) return;
+  ++scanVersion;
+  recoverScan = false;
   if (state.error && !state.status) {
     state = { ...state, status: 'error', results: Array.isArray(state.results) ? state.results : [] };
   }
@@ -263,6 +280,7 @@ function applyOpenTabsScanState(state) {
   lastScanRenderKey = renderKey;
 
   if (state.status === 'running') {
+    startScanPolling();
     setLoading('scan', true);
     progress.style.display = 'block';
     const total = state.total || 0;
@@ -291,16 +309,34 @@ function applyOpenTabsScanState(state) {
   }
 }
 
+function offerScanRecovery() {
+  stopScanPolling();
+  recoverScan = true;
+  setLoading('scan', false);
+  document.getElementById('scan-label').textContent = '重新获取扫描进度';
+  document.getElementById('progress-text-scan').textContent = '暂时无法获取进度，后台扫描可能仍在运行。';
+}
+
 function startScanPolling() {
   if (scanPollTimer) return;
-  scanPollTimer = setInterval(async () => {
+  let pending = false, failures = 0;
+  const timer = setInterval(async () => {
+    if (pending || timer !== scanPollTimer) return;
+    const version = scanVersion;
+    pending = true;
     try {
       const state = await sendBackgroundMessage({ action: 'getOpenTabsScanState' });
-      applyOpenTabsScanState(state);
+      if (!state?.status) throw new Error('未收到扫描状态');
+      failures = 0;
+      if (timer === scanPollTimer && version === scanVersion) applyOpenTabsScanState(state);
     } catch (_) {
-      stopScanPolling();
+      if (version !== scanVersion) failures = 0;
+      else if (timer === scanPollTimer && ++failures >= 3) offerScanRecovery();
+    } finally {
+      pending = false;
     }
   }, 700);
+  scanPollTimer = timer;
 }
 
 function stopScanPolling() {
@@ -719,6 +755,7 @@ document.getElementById('btn-scan-search').addEventListener('click', async () =>
     return;
   }
 
+  ++searchVersion;
   setSearchLoading(true);
   const progress = document.getElementById('progress-search');
   const progressText = document.getElementById('progress-text-search');
@@ -839,9 +876,10 @@ function renderSearchTabList() {
 }
 
 async function restoreSearchScanState() {
+  const version = searchVersion;
   try {
     const state = await sendBackgroundMessage({ action: 'getSearchScanState' });
-    if (state && state.status && state.status !== 'idle') {
+    if (version === searchVersion && state && state.status && state.status !== 'idle') {
       applySearchScanState(state);
     }
   } catch (_) {}
@@ -854,6 +892,8 @@ function scanSummary(tabs) {
 
 function applySearchScanState(state) {
   if (!state) return;
+  ++searchVersion;
+  uncheckedSearchRows.clear();
   searchRawItems = Array.isArray(state.items) ? state.items : [];
   searchLastMeta = {
     tabs: Array.isArray(state.tabs) ? state.tabs : [],
@@ -963,11 +1003,13 @@ function renderSearchResults() {
   wrap.appendChild(header);
 
   header.querySelector('#sel-all-search').addEventListener('click', () => {
+    searchVisibleItems.forEach(item => uncheckedSearchRows.delete(item));
     wrap.querySelectorAll('.search-item-checkbox').forEach(cb => { cb.checked = true; });
     wrap.querySelectorAll('.search-card').forEach(c => c.classList.add('selected'));
     updateSearchBottomBar();
   });
   header.querySelector('#desel-search').addEventListener('click', () => {
+    searchVisibleItems.forEach(item => uncheckedSearchRows.add(item));
     wrap.querySelectorAll('.search-item-checkbox').forEach(cb => { cb.checked = false; });
     wrap.querySelectorAll('.search-card').forEach(c => c.classList.remove('selected'));
     updateSearchBottomBar();
@@ -1009,15 +1051,18 @@ function renderSearchResults() {
     `;
 
     const cb = card.querySelector('.search-item-checkbox');
+    cb.checked = !uncheckedSearchRows.has(item);
+    card.classList.toggle('selected', cb.checked);
     cb.addEventListener('change', () => {
+      if (cb.checked) uncheckedSearchRows.delete(item);
+      else uncheckedSearchRows.add(item);
       card.classList.toggle('selected', cb.checked);
       updateSearchBottomBar();
     });
     card.querySelector('.search-card-header').addEventListener('click', e => {
       if (e.target === cb) return;
       cb.checked = !cb.checked;
-      card.classList.toggle('selected', cb.checked);
-      updateSearchBottomBar();
+      cb.dispatchEvent(new Event('change'));
     });
 
     wrap.appendChild(card);
