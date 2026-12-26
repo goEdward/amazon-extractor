@@ -155,19 +155,8 @@ async function runOpenTabsScanJob() {
     });
   });
 
-  const finalResults = results.filter(Boolean);
-  await setOpenTabsScanState({
-    status: 'done',
-    type: 'open_tabs',
-    total: amazonTabs.length,
-    completed: finalResults.length,
-    skippedUnavailable,
-    results: finalResults,
-    startedAt,
-    updatedAt: Date.now(),
-    error: null
-  });
-  return finalResults;
+  // The last progress update already persisted the complete result.
+  return results;
 }
 
 // ── Search results: manual tab discovery & scan ──────────────────────────────
@@ -355,7 +344,7 @@ async function extractFromOpenTabs(mode = 'text') {
     await runWithConcurrency(amazonTabs, 3, async (tab, index) => {
       const data = mode === 'text'
         ? await extractOpenTabTextFast(tab)
-        : await injectAndExtract(tab.id, mode);
+        : await injectAndExtract(tab.id, mode, null, { url: tab.url });
       results[index] = normalizeOpenTabResult(data, tab);
     });
     return results.filter(Boolean);
@@ -377,17 +366,10 @@ async function extractFromUrls(urls, mode = 'text') {
     try {
       tab = await chrome.tabs.create({ url, active: false });
       await waitForTabLoad(tab.id);
-      if (mode === 'text') {
-        const firstPass = await injectAndExtract(tab.id, mode);
-        if (!needsTextRetry(firstPass)) {
-          results.push({ ...firstPass, source: "url_input" });
-          continue;
-        }
-        await prepareTextPage(tab.id);
-        await sleep(350);
-      }
-      const data = await injectAndExtract(tab.id, mode);
-      results.push({ ...data, source: "url_input" });
+      const data = mode === 'text'
+        ? await extractOpenTabTextFast({ id: tab.id, url })
+        : await injectAndExtract(tab.id, mode, null, { url });
+      results.push({ url, title: '', bullets: [], ...data, source: 'url_input' });
     } catch (e) {
       results.push({ url, error: e.message, title: "", bullets: [] });
     } finally {
@@ -405,7 +387,9 @@ async function extractImagesFromActiveTab() {
     if (!isAmazonProductUrl(tab.url)) {
       return { error: '当前标签页不是亚马逊商品页面', mainImages: [], aplusImages: [] };
     }
-    await ensureTabReady(tab.id);
+    const current = await ensureTabReady(tab.id);
+    if (!sameProductUrl(tab.url, current.url)) throw Error(PAGE_CHANGED);
+    const product = { url: tab.url };
     // A+ content is lazy-loaded; scroll to trigger it, then restore scroll position.
     let savedScroll = null;
     try {
@@ -417,10 +401,11 @@ async function extractImagesFromActiveTab() {
           return prev;
         }
       });
+      product.documentId = pos?.documentId;
       savedScroll = pos && pos.result ? pos.result : null;
       await sleep(1200);
       const data = await withTimeout(
-        job => injectAndExtract(tab.id, 'images', job),
+        job => injectAndExtract(tab.id, 'images', job, product),
         TAB_EXTRACTION_TIMEOUT_MS,
         `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），请重试`
       );
@@ -429,7 +414,7 @@ async function extractImagesFromActiveTab() {
       if (savedScroll) {
         try {
           await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
+            target: scriptTarget(tab.id, product.documentId),
             func: (x, y) => window.scrollTo({ left: x, top: y, behavior: 'instant' }),
             args: [savedScroll.x, savedScroll.y]
           });
@@ -481,24 +466,34 @@ function withTabLock(tabId, fn) {
   return next;
 }
 
-async function injectAndExtract(tabId, mode = 'text', job) {
+const PAGE_CHANGED = '扫描期间商品页已变化，请重新提取';
+function scriptTarget(tabId, documentId) {
+  return documentId ? { tabId, documentIds: [documentId] } : { tabId };
+}
+
+async function injectAndExtract(tabId, mode = 'text', job, product) {
   return withTabLock(tabId, async () => {
     try {
-      await ensureTabReady(tabId);
+      const current = await ensureTabReady(tabId);
+      if (product?.url && !sameProductUrl(product.url, current.url)) return { error: PAGE_CHANGED };
       if (expired(job)) return;
       // Inject mode flag first
       const injection = await chrome.scripting.executeScript({
-        target: { tabId },
+        target: scriptTarget(tabId, product?.documentId),
         func: (m) => { window.__amazonExtractMode = m; },
         args: [mode]
       });
       if (expired(job)) return;
-      const documentId = injection?.[0]?.documentId;
+      const documentId = injection?.[0]?.documentId ?? product?.documentId;
+      if (product) product.documentId = documentId;
       const res = await chrome.scripting.executeScript({
-        target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
+        target: scriptTarget(tabId, documentId),
         files: ['content.js']
       });
-      if (res && res[0]) return res[0].result || { error: '提取结果为空' };
+      const data = res?.[0]?.result;
+      if (product?.url && data?.url && !sameProductUrl(product.url, data.url))
+        return { error: PAGE_CHANGED };
+      if (res?.[0]) return data || { error: '提取结果为空' };
       return { error: '注入失败' };
     } catch (e) {
       return { error: `注入错误: ${e.message}` };
@@ -508,17 +503,21 @@ async function injectAndExtract(tabId, mode = 'text', job) {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 async function extractOpenTabTextFast(tab, job) {
-  const data = await injectAndExtract(tab.id, 'text', job);
+  const product = { url: tab.url };
+  const data = await injectAndExtract(tab.id, 'text', job, product);
   if (expired(job) || !needsTextRetry(data)) return data;
-  await prepareTextPage(tab.id, job?.deadline);
+  await prepareTextPage(tab.id, job?.deadline, product.documentId);
   if (expired(job)) return data;
   await sleep(350);
   if (expired(job)) return data;
-  return injectAndExtract(tab.id, 'text', job);
+  const retry = await injectAndExtract(tab.id, 'text', job, product);
+  if (data?.asin && retry?.asin && data.asin !== retry.asin) return { error: PAGE_CHANGED };
+  return retry;
 }
 
 function needsTextRetry(data) {
   if (!data) return true;
+  if (data.error && !data.asin) return false;
   if (data.itemName && data.itemHighlights && data.itemHighlights.length) return false;
   if (data.error && !data.title && (!data.bullets || data.bullets.length === 0)) return true;
   return !data.bullets || data.bullets.length === 0;
@@ -534,6 +533,7 @@ function normalizeOpenTabResult(data, tab) {
     itemHighlights: Array.isArray(result.itemHighlights) ? result.itemHighlights : [],
     bullets: Array.isArray(result.bullets) ? result.bullets : [],
     source: 'open_tab',
+    tabId: tab.id,
     tabTitle: tab.title || ''
   };
 }
@@ -587,10 +587,10 @@ async function runWithConcurrency(items, limit, worker) {
   await Promise.all(runners);
 }
 
-async function prepareTextPage(tabId, deadline = Number.MAX_SAFE_INTEGER) {
+async function prepareTextPage(tabId, deadline = Number.MAX_SAFE_INTEGER, documentId) {
   try {
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target: scriptTarget(tabId, documentId),
       args: [deadline],
       func: async (until) => {
         const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -658,14 +658,24 @@ async function waitForTabLoad(tabId, timeout = 15000) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-function isAmazonProductUrl(url) {
+// Compare the marketplace and URL product, not the selected child of a parent page.
+function productKey(url) {
   try {
     const u = new URL(url);
-    return (
-      isAmazonHostname(u.hostname) &&
-      /\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:[/?]|$)/i.test(u.pathname)
-    );
-  } catch { return false; }
+    const asin = u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1];
+    if (asin && isAmazonHostname(u.hostname) && /^https?:$/.test(u.protocol))
+      return u.hostname.replace(/^www\./, '') + '/' + asin.toUpperCase();
+  } catch {}
+  return '';
+}
+
+function isAmazonProductUrl(url) {
+  return !!productKey(url);
+}
+
+function sameProductUrl(before, after) {
+  const key = productKey(before);
+  return !!key && (before === after || key === productKey(after));
 }
 
 function isAmazonSearchUrl(url) {

@@ -172,3 +172,35 @@ test("explicit current main image takes priority over unowned stale image", () =
   assert.deepEqual([...w.eval(fs.readFileSync("content.js","utf8")).mainImages], [base+"blue.jpg"]);
   w.close();
 });
+
+test("all A+ sections are merged without duplicates or unrelated product images", () => {
+  const base = "https://m.media-amazon.com/images/I/";
+  const {window:w} = new JSDOM(
+    '<div id=aplusBrandStory_feature_div><img src="'+base+'brand.jpg"></div>' +
+    '<div id=aplus><div class=aplus-v2><img src="'+base+'brand.jpg"><img data-src="'+base+'info.jpg">' +
+    '<div data-asin=B000000002><img src="'+base+'other.jpg"></div></div></div>',
+    {url:"https://www.amazon.com/dp/B000000001",runScripts:"outside-only"});
+  w.__amazonExtractMode = "images";
+  const result = w.eval(fs.readFileSync("content.js","utf8"));
+  assert.deepEqual([...result.aplusImages], [base+"brand.jpg",base+"info.jpg"]);
+  w.close();
+});
+
+test('wrapped initial gallery requires both the live ASIN and rendered main image', () => {
+  const base = 'https://m.media-amazon.com/images/I/';
+  const {window:w} = new JSDOM('<div id=twister></div><input id=ASIN value=B000000001>' +
+    '<img id=landingImage src="'+base+'main._AC_SX679_.jpg"><script></script>',
+    {url:'https://www.amazon.de/dp/B000000001',runScripts:'outside-only'});
+  const read = (asin, main) => {
+    const items = [{variant:'MAIN',hiRes:base+main+'._AC_SL1500_.jpg'},
+      {variant:'PT01',hiRes:base+'detail.jpg'}, {variant:'PT02',asin:'B000000003',large:base+'other.jpg'}];
+    w.document.querySelector('script').textContent =
+      "'colorImages': { 'initial': A.$.parseJSON('"+JSON.stringify(items)+"') }, 'asin' : '"+asin+"'";
+    w.__amazonExtractMode = 'images';
+    return [...w.eval(fs.readFileSync('content.js','utf8')).mainImages];
+  };
+  assert.deepEqual(read('B000000001','main'), [base+'main.jpg',base+'detail.jpg']);
+  assert.deepEqual(read('B000000002','main'), [base+'main.jpg']);
+  assert.deepEqual(read('B000000001','stale'), [base+'main.jpg']);
+  w.close();
+});

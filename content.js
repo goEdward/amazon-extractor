@@ -334,10 +334,23 @@
         return null;
       }
 
-      // Inline initial images can still describe the previous child after a variant switch.
+      // The full gallery may be a JSON string, while the swatch map has only one photo.
+      // Never run page code or trust the initial gallery after a variant switch.
+      function wrappedGallery(text) {
+        const raw = /'colorImages'\s*:\s*\{\s*'initial'\s*:\s*A\.\$\.parseJSON\('(\[[^']*\])'\)/.exec(text);
+        if (!raw || !landingImg || /'asin'\s*:\s*'([A-Z0-9]{10})'/i.exec(text)?.[1].toUpperCase() !== asin) return;
+        try {
+          const items = JSON.parse(raw[1]);
+          const main = items.find(item => item?.variant === 'MAIN');
+          const shown = toHiRes(landingImg.getAttribute('src'));
+          if (shown && [main?.hiRes, main?.large].some(url => toHiRes(url) === shown)) return items;
+        } catch (_) {}
+      }
+
       for (const script of document.querySelectorAll('script:not([src])')) {
         const text = script.textContent || '';
-        const groups = parseJsonObjectAfter(text, /['"]colorImages['"]\s*:/);
+        const gallery = wrappedGallery(text);
+        const groups = gallery ? { [asin]: gallery } : parseJsonObjectAfter(text, /['"]colorImages['"]\s*:/);
         if (!groups || typeof groups !== 'object') continue;
         let matchedKey = Array.isArray(groups[asin]) ? asin : '';
         if (!matchedKey) {
@@ -366,22 +379,16 @@
 
       // ── A+ images ─────────────────────────────────────────────────
       const aplusUrls = [];
-      const aplusRoot = document.querySelector(
-        '#aplus, #aplusBrandStory_feature_div, #aplus3P_feature_div, .aplus-v2, #dpx-aplus-product-description_feature_div'
-      );
-      if (aplusRoot) {
-        aplusRoot.querySelectorAll('img').forEach(img => {
+      const collectAplus = selector => {
+        document.querySelectorAll(selector).forEach(img => {
+          const owner = img.closest('[data-asin]')?.dataset.asin;
+          if (/^[a-z0-9]{10}$/i.test(owner || '') && owner.toUpperCase() !== asin) return;
           const src = imageSource(img);
-          if (src && isValidImageUrl(src)) aplusUrls.push(toHiRes(src));
+          if (src) aplusUrls.push(toHiRes(src));
         });
-      }
-      // Fallback: broader A+ selectors
-      if (aplusUrls.length === 0) {
-        document.querySelectorAll('#productDescription img, .aplus-module img').forEach(img => {
-          const src = imageSource(img);
-          if (src && isValidImageUrl(src)) aplusUrls.push(toHiRes(src));
-        });
-      }
+      };
+      collectAplus(':is(#aplus, #aplusBrandStory_feature_div, #aplus3P_feature_div, .aplus-v2, #dpx-aplus-product-description_feature_div) img');
+      if (!aplusUrls.length) collectAplus('#productDescription img, .aplus-module img');
       result.aplusImages = dedupe(aplusUrls.filter(isValidImageUrl));
 
       if (result.mainImages.length === 0 && result.aplusImages.length === 0)

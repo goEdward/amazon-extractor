@@ -448,3 +448,78 @@ test('pending scans stay locked through selection changes and errors cannot copy
     assert.equal(w.getSelectedSearchItems()[0].title, 'New');
   } finally { w.close(); }
 });
+
+test('product scan rejects navigation before injection, in flight and on retry', async () => {
+  const tab = {id: 8, url: 'https://amazon.com/dp/B000000001', status: 'complete'};
+  const other = 'https://amazon.com/dp/B000000002';
+  const {context:c, injectedCalls} = loadBackgroundWithMockChrome([tab], {
+    8: {url:other, asin:'B000000002',title:'wrong',bullets:['text']}
+  });
+  const ready = c.chrome.tabs.get;
+  c.chrome.tabs.get = async () => ({...tab, url:other});
+  assert.match((await c.runOpenTabsScanJob())[0].error, /变化/);
+  assert.equal(injectedCalls.length, 0);
+  c.chrome.tabs.get = ready;
+  assert.match((await c.runOpenTabsScanJob())[0].error, /变化/);
+  c.sleep = async () => {};
+  let child = 'B000000003';
+  c.chrome.scripting.executeScript = async ({files}) => files
+    ? [{result:{url:tab.url,asin:child,title:'T',bullets:[]}}] : [{documentId:'doc'}];
+  c.prepareTextPage = async () => { child = 'B000000004'; };
+  assert.match((await c.runOpenTabsScanJob())[0].error, /变化/);
+  assert.equal((await c.runOpenTabsScanJob())[0].asin, child);
+});
+
+test('open tab progress preserves separate choices for duplicate ASINs and tolerates failed URL rows', async () => {
+  const {window:w} = new JSDOM(fs.readFileSync('popup.html','utf8'), {runScripts:'outside-only'});
+  w.chrome = {runtime:{sendMessage:async () => ({status:'idle'})}, storage:{onChanged:{addListener(){}}}};
+  try {
+    w.eval(fs.readFileSync('popup.js','utf8'));
+    await new Promise(setImmediate);
+    const a = {title:'A',asin:'B000000001',tabId:1,bullets:[]}, b = {...a,tabId:2};
+    w.applyOpenTabsScanState({status:'running',startedAt:1,total:2,results:[a]});
+    const first = w.document.querySelector('.card-checkbox');
+    first.click();
+    w.applyOpenTabsScanState({status:'done',startedAt:1,total:2,results:[b,a]});
+    assert.deepEqual(Array.from(w.getSelectedTextItems(), r => r.tabId), [2]);
+    assert.equal(w.document.querySelectorAll('.card-checkbox')[1], first);
+    assert.equal(first.dataset.idx, '1');
+    w.applyOpenTabsScanState({status:'done',startedAt:2,total:2,results:[b,a]});
+    assert.equal(w.getSelectedTextItems().length, 2);
+    w.renderResults('url', [a,{error:'注入失败'},b]);
+    assert.equal(w.document.querySelectorAll('#results-url .card-checkbox:checked').length, 2);
+  } finally { w.close(); }
+});
+
+test('one injection failure in a URL batch leaves other rows selectable and unlocks the button', async () => {
+  const urls = [1,2,3].map(n => 'https://amazon.com/dp/B00000000' + n);
+  const tabs = urls.map((url,i) => ({id:i+1, url, status:'complete'}));
+  const {context:c} = loadBackgroundWithMockChrome(tabs);
+  const closed = [];
+  const event = {addListener(){},removeListener(){}};
+  Object.assign(c.chrome.tabs, {
+    create:async ({url}) => tabs.find(t => t.url === url),
+    remove:async id => closed.push(id), onUpdated:event, onRemoved:event
+  });
+  c.chrome.scripting.executeScript = async ({target:{tabId},files}) => {
+    if (tabId === 2) throw Error('injection unavailable');
+    const url = urls[tabId-1];
+    return files ? [{result:{url,asin:url.slice(-10),title:'item '+tabId,bullets:['text']}}] : [{documentId:'doc'}];
+  };
+  const {window:w} = new JSDOM(fs.readFileSync('popup.html','utf8'), {runScripts:'outside-only'});
+  w.chrome = {runtime:{sendMessage:async m => m.action === 'extractFromUrls'
+    ? c.extractFromUrls(m.urls) : {status:'idle'}},storage:{onChanged:event}};
+  try {
+    w.eval(fs.readFileSync('popup.js','utf8'));
+    const doc = w.document;
+    doc.querySelector('[data-tab=url]').click();
+    doc.querySelector('#url-input').value = urls.join('\n');
+    const button = doc.querySelector('#btn-extract-url');
+    button.click();
+    await new Promise(setImmediate);
+    assert.deepEqual(closed, [1,2,3]);
+    assert.match(doc.querySelector('.card-error').textContent, /injection unavailable/);
+    assert.deepEqual(Array.from(w.getSelectedTextItems(), r => r.title), ['item 1','item 3']);
+    assert.equal(button.disabled, false);
+  } finally { w.close(); }
+});

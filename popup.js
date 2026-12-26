@@ -11,6 +11,7 @@ let searchLoading = false;
 // Filtering keeps the original objects, including separate rows with the same ASIN.
 const uncheckedSearchRows = new Set();
 let lastScanRenderKey = '';
+let lastScanStart;
 // Image state
 let imgData = { mainImages: [], aplusImages: [], asin: '' };
 let selectedMainIdxs = new Set();
@@ -153,7 +154,7 @@ document.getElementById('btn-extract-url').addEventListener('click', async () =>
 
   const results = [];
   for (let i = 0; i < urls.length; i++) {
-    pt.textContent = `正在提取 ${i + 1}/${urls.length}...`;
+    pt.textContent = `正在提取 ${i + 1}/${urls.length}，请保持弹窗打开`;
     pf.style.width = `${Math.round((i / urls.length) * 100)}%`;
     try {
       const res = await sendBackgroundMessage({ action: 'extractFromUrls', urls: [urls[i]], mode: 'text' });
@@ -164,10 +165,12 @@ document.getElementById('btn-extract-url').addEventListener('click', async () =>
     }
     pf.style.width = `${Math.round(((i + 1) / urls.length) * 100)}%`;
   }
-  pt.textContent = `✓ 完成，共 ${results.length} 条`;
-  renderResults('url', results);
-  setLoading('url', false);
-  updateBottomBar();
+  try {
+    pt.textContent = `${scanSummary(results)}，共 ${results.length} 条`;
+    renderResults('url', results);
+  } finally {
+    setLoading('url', false);
+  }
 });
 
 // ── Image extraction from active tab ────────────────────────────
@@ -272,12 +275,14 @@ function applyOpenTabsScanState(state) {
   const text = document.getElementById('progress-text-scan');
   const fill = document.getElementById('progress-fill-scan');
   const empty = document.getElementById('empty-scan');
-  const renderKey = `${state.status || ''}|${state.completed || 0}|${state.total || 0}|${results.length}|${state.updatedAt || ''}|${state.error || ''}`;
+  const renderKey = `${state.startedAt}|${state.status || ''}|${state.completed || 0}|${state.total || 0}|${results.length}|${state.updatedAt || ''}|${state.error || ''}`;
 
   if (results.length && renderKey !== lastScanRenderKey) {
-    renderResults('scan', results);
+    renderResults('scan', results, state.startedAt === lastScanStart);
     empty.style.display = 'none';
   }
+  if (!results.length && textResultsByPanel.scan.length) clearResults('scan');
+  lastScanStart = state.startedAt;
   lastScanRenderKey = renderKey;
 
   if (state.status === 'running') {
@@ -458,8 +463,17 @@ function getItemHighlights(item) {
     : [];
 }
 
-function renderResults(panel, results) {
-  textResultsByPanel[panel] = results || [];
+function renderResults(panel, results, preserve = false) {
+  // Parallel tabs finish out of order. A row index or ASIN alone is not unique.
+  const key = item => item.tabId ?? item.url ?? item.asin;
+  const previous = new Map();
+  if (preserve) {
+    document.querySelectorAll('#results-scan .product-card').forEach((card, idx) => {
+      previous.set(key(textResultsByPanel.scan[idx]), card);
+    });
+  }
+  results = (results || []).map(item => Array.isArray(item.bullets) ? item : { ...item, bullets: [] });
+  textResultsByPanel[panel] = results;
   if (currentPanel === panel) allResults = textResultsByPanel[panel];
 
   const wrap = document.getElementById(`results-${panel}`);
@@ -490,12 +504,19 @@ function renderResults(panel, results) {
   });
 
   results.forEach((item, idx) => {
+    // Completed rows never change during the same scan. Keep their details and checkboxes.
+    const existing = previous.get(key(item));
+    if (existing) {
+      previous.delete(key(item));
+      existing.querySelector('.card-checkbox').dataset.idx = idx;
+      wrap.appendChild(existing);
+      return;
+    }
     const card = document.createElement('div');
     card.className = 'product-card' + (item.error ? ' error-card' : '');
     const hasData = !item.error && item.title;
     const highlights = getItemHighlights(item);
     const hasDetails = item.bullets.length || highlights.length;
-    const bulletId = `bullets-${panel}-${idx}`;
     card.innerHTML = `
       <div class="card-header">
         <input type="checkbox" class="card-checkbox" ${hasData ? 'checked' : 'disabled'} data-idx="${idx}">
@@ -505,11 +526,11 @@ function renderResults(panel, results) {
             : (`Item Name: ${escapeHtml(item.itemName || item.title)}`)
         }</div>
         ${item.asin ? `<span class="card-asin">${escapeHtml(item.asin)}</span>` : ''}
-        ${hasData && hasDetails ? `<button class="toggle-btn" data-idx="${idx}">详情 ▾</button>` : ''}
+        ${hasData && hasDetails ? `<button class="toggle-btn">详情 ▾</button>` : ''}
       </div>
       ${item.error ? `<div class="card-error">⚠ ${escapeHtml(item.error)}</div>` : ''}
       ${hasData && hasDetails ? `
-        <div class="card-bullets" id="${bulletId}">
+        <div class="card-bullets">
           ${highlights.length ? `<div class="detail-label">Item Highlights</div>${highlights.map(b => `<p class="item-highlight">${escapeHtml(b)}</p>`).join('')}` : ''}
           <div class="detail-label">五点描述</div>
           ${item.bullets.slice(0, 8).map(b => `<div class="bullet-item"><span>${escapeHtml(b)}</span></div>`).join('')}
@@ -521,7 +542,7 @@ function renderResults(panel, results) {
     if (toggleBtn) {
       toggleBtn.addEventListener('click', e => {
         e.stopPropagation();
-        const bw = document.getElementById(bulletId);
+        const bw = card.querySelector('.card-bullets');
         const open = bw.classList.toggle('open');
         toggleBtn.textContent = open ? '详情 ▴' : '详情 ▾';
         if (open) {
