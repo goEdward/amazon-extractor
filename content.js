@@ -93,7 +93,12 @@
 
   // ── Text extraction ──────────────────────────────────────────────
 
-  function extractNameAndHighlights(titleEl) {
+  function belongsToProduct(el, asin) {
+    const owner = el.closest('[data-asin]')?.dataset.asin?.toUpperCase();
+    return (!owner || owner === asin) && visible(el);
+  }
+
+  function extractNameAndHighlights(titleEl, asin) {
     const scope = document.querySelector('#centerCol') || document.querySelector('#dp') || document;
     const fieldSelector = '[id], [data-feature-name], [data-csa-c-content-id], [itemprop]';
     const fields = Array.from(scope.querySelectorAll(fieldSelector));
@@ -115,11 +120,12 @@
       const next = label.nextElementSibling || (label.parentElement && label.parentElement.nextElementSibling);
       if (next && next.matches('ul, ol') && !isHidden(next)) highlightRoots.push(next);
     }
-    const roots = dedupe(highlightRoots);
+    const roots = dedupe(highlightRoots).filter(el => belongsToProduct(el, asin));
     const read = el => normalizeText(el.innerText || el.textContent);
     const itemHighlights = dedupe(roots.flatMap(root => {
-      const items = Array.from(root.querySelectorAll('li')).filter(el => !el.querySelector('li') && !isHidden(el));
-      if (items.length) return items.map(read).filter(Boolean);
+      const items = Array.from(root.querySelectorAll('li'));
+      if (items.length) return items.filter(el => !el.querySelector('li') &&
+        !isHidden(el) && belongsToProduct(el, asin)).map(read).filter(Boolean);
       const copy = root.cloneNode(true);
       copy.querySelectorAll('h2, h3, h4, span, legend').forEach(el => {
         if (labelText(el) === 'item highlights') el.remove();
@@ -127,7 +133,7 @@
       const value = normalizeText(copy.textContent);
       return value && value.toLowerCase() !== 'item highlights' ? [value] : [];
     }));
-    const nameEl = fields.find(el => isField(el, 'itemname') && !isHidden(el)) || titleEl;
+    const nameEl = fields.find(el => isField(el, 'itemname') && !isHidden(el) && belongsToProduct(el, asin)) || titleEl;
     let itemName = '';
     if (nameEl) {
       if (roots.some(root => nameEl.contains(root))) {
@@ -148,10 +154,12 @@
   function extractTextData() {
     const result = { url: window.location.href, title: '', itemName: '', itemHighlights: [], bullets: [], asin: getAsin(), error: null };
     try {
-      const titleEl = document.querySelector('#productTitle') ||
-                      document.querySelector('h1.a-size-large') ||
-                      document.querySelector('span[id*="title"]');
-      const fields = extractNameAndHighlights(titleEl);
+      let titleEl;
+      for (const selector of ['#productTitle', 'h1.a-size-large', 'span[id*="title"]']) {
+        titleEl = Array.from(document.querySelectorAll(selector)).find(el => belongsToProduct(el, result.asin));
+        if (titleEl) break;
+      }
+      const fields = extractNameAndHighlights(titleEl, result.asin);
       result.itemName = fields.itemName;
       result.itemHighlights = fields.itemHighlights;
       result.title = result.itemName;
@@ -171,6 +179,7 @@
       const collectBullets = root => {
         if (!root || isHidden(root)) return [];
         const items = Array.from(root.querySelectorAll('li .a-list-item, li'))
+          .filter(el => !isHidden(el) && belongsToProduct(el, result.asin))
           .filter(el => !fields.highlightRoots.some(highlights => highlights.contains(el)))
           .filter(el => el.tagName.toLowerCase() !== 'li' || !el.querySelector('.a-list-item'))
           .map(el => normalizeText(el.innerText || el.textContent))
@@ -267,7 +276,9 @@
         return (!owner || owner === asin) && visible(img);
       };
       // Prefer the rendered image when a variant switch leaves old metadata.
-      const landingImg = Array.from(document.querySelectorAll('#landingImage, #imgTagWrapperId img')).find(currentImage);
+      const mainCandidates = Array.from(document.querySelectorAll('#landingImage, #imgTagWrapperId img'));
+      const landingImg = mainCandidates.find(img => owned(img) && currentImage(img)) ||
+        mainCandidates.find(currentImage);
       if (landingImg) {
         const allowMetadata = !variant || owned(landingImg);
         let src = imageSource(landingImg);
@@ -412,22 +423,35 @@
     return '';
   }
 
+  // The DOM is read synchronously. Share visibility checks across the two title selectors.
+  const searchVisibility = new WeakMap();
+  function visibleSearchNode(el) {
+    if (!searchVisibility.has(el)) {
+      const link = el.closest('a');
+      searchVisibility.set(el, !isHidden(el) && !el.closest('[hidden],.aok-hidden,.a-hidden') &&
+        (!link || link === el || !isHidden(link)));
+    }
+    return searchVisibility.get(el);
+  }
+
   function extractCardTitleAndHighlights(card) {
-    const titleRecipe = card.querySelector('[data-cy="title-recipe"], .s-title-instructions-style');
+    const titleRecipe = Array.from(card.querySelectorAll('[data-cy="title-recipe"], .s-title-instructions-style')).find(visibleSearchNode);
     let title = '';
     let h2Aria = '';
+    let titleLink = null;
 
     if (titleRecipe) {
       const productLinkedCandidates = Array.from(
         titleRecipe.querySelectorAll('a[href*="/dp/"] h2, h2 a[href*="/dp/"], a[href*="/gp/product/"] h2, h2 a[href*="/gp/product/"], a[href*="/sspa/click"] h2, h2 a[href*="/sspa/click"]')
-      ).filter(el => !isHidden(el));
+      ).filter(visibleSearchNode);
       const genericLinkedCandidates = Array.from(titleRecipe.querySelectorAll('a h2, h2 a'))
-        .filter(el => !isHidden(el));
+        .filter(visibleSearchNode);
       const linkedCandidates = dedupe([...productLinkedCandidates, ...genericLinkedCandidates]);
       for (const el of linkedCandidates) {
         const text = readVisibleText(el);
         if (text) {
           title = text;
+          titleLink = el.closest('a[href]');
           const h2 = el.tagName.toLowerCase() === 'h2' ? el : el.closest('h2');
           if (h2) h2Aria = h2.getAttribute('aria-label') || '';
           break;
@@ -436,7 +460,7 @@
 
       if (!title) {
         const headingCandidates = Array.from(titleRecipe.querySelectorAll('h2'))
-          .filter(el => !isHidden(el))
+          .filter(visibleSearchNode)
           .map(el => ({
             el,
             text: readVisibleText(el),
@@ -454,11 +478,12 @@
 
       if (!title) {
         const linkCandidates = Array.from(titleRecipe.querySelectorAll('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]'))
-          .filter(el => !isHidden(el));
+          .filter(visibleSearchNode);
         for (const el of linkCandidates) {
           const text = readVisibleText(el);
           if (text && !SPONSORED_LABEL_RE.test(text)) {
             title = text;
+            titleLink = el;
             break;
           }
         }
@@ -468,11 +493,12 @@
     if (!title) {
       const fallbackCandidates = Array.from(
         card.querySelectorAll('a[href*="/dp/"] h2, h2 a[href*="/dp/"], a[href*="/gp/product/"] h2, h2 a[href*="/gp/product/"], a[href*="/sspa/click"] h2, h2 a[href*="/sspa/click"]')
-      ).filter(el => !isHidden(el));
+      ).filter(visibleSearchNode);
       for (const el of fallbackCandidates) {
         const text = readVisibleText(el);
         if (text) {
           title = text;
+          titleLink = el.closest('a[href]');
           const h2 = el.tagName.toLowerCase() === 'h2' ? el : el.closest('h2');
           if (h2) h2Aria = h2.getAttribute('aria-label') || '';
           break;
@@ -481,7 +507,7 @@
     }
 
     if (!title) {
-      const ariaH2 = Array.from(card.querySelectorAll('h2[aria-label]')).find(el => !isHidden(el));
+      const ariaH2 = Array.from(card.querySelectorAll('h2[aria-label]')).find(visibleSearchNode);
       if (ariaH2) {
         h2Aria = ariaH2.getAttribute('aria-label') || '';
         title = normalizeText(h2Aria.replace(SPONSORED_ARIA_PREFIX_RE, ''));
@@ -493,29 +519,28 @@
     const itemHighlights = titleRecipe
       ? dedupe(
           Array.from(titleRecipe.querySelectorAll('.title-differentiators'))
-            .filter(el => !isHidden(el))
+            .filter(visibleSearchNode)
             .map(el => readVisibleText(el))
             .filter(Boolean)
         )
       : [];
 
-    return { title, itemHighlights, h2Aria, titleRecipe };
+    return { title, itemHighlights, h2Aria, titleRecipe, titleLink };
   }
 
   function isSponsoredCard(card, titleRecipe, h2Aria) {
     if (card.classList.contains('AdHolder')) return true;
-    if (card.querySelector('.puis-sponsored-label-text, .s-sponsored-label-info-icon, [data-component-type="sp-sponsored-result"], [data-a-popover*="sp-info-popover"]')) {
-      return true;
-    }
+    const markers = card.querySelectorAll('.puis-sponsored-label-text, .s-sponsored-label-info-icon, [data-component-type="sp-sponsored-result"], [data-a-popover*="sp-info-popover"]');
+    if (Array.from(markers).some(visible)) return true;
     if (h2Aria && SPONSORED_ARIA_PREFIX_RE.test(h2Aria)) return true;
     if (titleRecipe) {
       const hasSponsoredText = Array.from(titleRecipe.querySelectorAll('span, a')).some(el =>
-        !isHidden(el) && SPONSORED_LABEL_RE.test(normalizeText(el.innerText || el.textContent))
+        SPONSORED_LABEL_RE.test(normalizeText(el.innerText || el.textContent)) && visible(el)
       );
       if (hasSponsoredText) return true;
     }
-    const primaryLink = (titleRecipe || card).querySelector('a[href*="/sspa/click"]');
-    if (primaryLink) return true;
+    const adLinks = (titleRecipe || card).querySelectorAll('a[href*="/sspa/click"]');
+    if (Array.from(adLinks).some(visible)) return true;
     return false;
   }
 
@@ -538,6 +563,7 @@
     };
 
     try {
+      let conflicts = 0;
       let cards = Array.from(document.querySelectorAll('[data-component-type="s-search-result"]'));
       if (!cards.length) {
         cards = Array.from(document.querySelectorAll('.s-main-slot .s-result-item[data-asin], [data-asin].s-result-item'))
@@ -550,15 +576,20 @@
         let asin = normalizeText(card.getAttribute('data-asin') || '').toUpperCase();
         if (!/^[A-Z0-9]{10}$/.test(asin)) asin = '';
 
-        const { title, itemHighlights, h2Aria, titleRecipe } = extractCardTitleAndHighlights(card);
-        const linkScope = titleRecipe || card;
-        const linkEl = linkScope.querySelector('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]') ||
-                       card.querySelector('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]');
-        const rawHref = linkEl ? (linkEl.getAttribute('href') || '') : '';
-
-        if (!asin && rawHref) {
-          asin = extractAsinFromHref(rawHref);
+        const { title, itemHighlights, h2Aria, titleLink, titleRecipe } = extractCardTitleAndHighlights(card);
+        let rawHref = titleLink?.getAttribute('href') || '';
+        if (!rawHref && !asin) {
+          const links = Array.from((titleRecipe || card).querySelectorAll(
+            'a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/sspa/click"]'
+          )).filter(visible);
+          if (links.length === 1) rawHref = links[0].getAttribute('href') || '';
         }
+        const linkedAsin = extractAsinFromHref(rawHref);
+        if (asin && linkedAsin && linkedAsin !== asin) {
+          conflicts++;
+          continue;
+        }
+        asin = asin || linkedAsin;
 
         if (!asin && !title) continue;
 
@@ -579,7 +610,9 @@
         });
       }
 
-      if (!result.items.length) {
+      if (conflicts) {
+        result.error = '标题链接与商品编号冲突，已跳过 ' + conflicts + ' 条';
+      } else if (!result.items.length) {
         result.error = '未检测到搜索结果商品，请确认搜索结果页已完全加载';
       }
     } catch (e) {

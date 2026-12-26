@@ -264,6 +264,13 @@ async function scanSearchTabs(tabIds) {
       `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），已跳过`
     );
 
+    if (data?.items?.length && data.url?.split('#')[0] !== tab.url.split('#')[0]) {
+      perTabResults[index] = {
+        tabId: tab.id, url: tab.url, query: meta.query, page: meta.page, host: meta.host,
+        items: [], error: '扫描期间页面已变化，请刷新搜索页列表后重试'
+      };
+      return;
+    }
     const rawItems = Array.isArray(data && data.items) ? data.items : [];
     const normalizedItems = rawItems.map(item => ({
       position: item.position || 0,
@@ -480,14 +487,15 @@ async function injectAndExtract(tabId, mode = 'text', job) {
       await ensureTabReady(tabId);
       if (expired(job)) return;
       // Inject mode flag first
-      await chrome.scripting.executeScript({
+      const injection = await chrome.scripting.executeScript({
         target: { tabId },
         func: (m) => { window.__amazonExtractMode = m; },
         args: [mode]
       });
       if (expired(job)) return;
+      const documentId = injection?.[0]?.documentId;
       const res = await chrome.scripting.executeScript({
-        target: { tabId },
+        target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
         files: ['content.js']
       });
       if (res && res[0]) return res[0].result || { error: '提取结果为空' };

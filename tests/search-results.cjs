@@ -377,3 +377,74 @@ test('popup retains individual selections, retries polling and resumes without a
     assert.equal(get('#btn-scan').disabled, false);
   } finally { w.close(); }
 });
+
+test('search uses the visible title link, rejects mismatched identities and ignores hidden ads', () => {
+  const result = extractSearch(
+    '<div data-component-type="s-search-result"><div data-cy="title-recipe">' +
+    '<a hidden href="/sspa/click?url=%2Fdp%2FB000000001"><h2>Old</h2></a>' +
+    '<a href="/dp/B000000002"><h2>Current</h2></a></div></div>' +
+    '<div data-component-type="s-search-result" data-asin="B000000003">' +
+    '<h2><a href="/dp/B000000004">Conflicting</a></h2></div>');
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].asin, 'B000000002');
+  assert.equal(result.items[0].title, 'Current');
+  assert.equal(result.items[0].isSponsored, false);
+  assert.match(result.error, /冲突/);
+});
+
+test('the content script runs in the document where the mode was selected', async () => {
+  const {context} = loadBackgroundWithMockChrome([{id: 1, status: 'complete'}]);
+  let target;
+  context.chrome.scripting.executeScript = async args => {
+    if (args.func) return [{documentId: 'selected'}];
+    target = args.target;
+    return [{result: {items: []}}];
+  };
+  await context.injectAndExtract(1, 'search');
+  assert.equal(target.tabId, 1);
+  assert.deepEqual([...target.documentIds], ['selected']);
+});
+
+test('navigation during search cannot relabel another marketplace', async () => {
+  const {context} = loadBackgroundWithMockChrome(
+    [{id: 1, status: 'complete', url: 'https://amazon.com/s?k=jar'}],
+    {1: {url: 'https://amazon.de/s?k=glas', items: [{title: 'Other'}]}});
+  const state = await context.scanSearchTabs([1]);
+  assert.equal(state.items.length, 0);
+  assert.match(state.tabs[0].error, /页面已变化/);
+});
+
+test('pending scans stay locked through selection changes and errors cannot copy old items', async () => {
+  const {window:w} = new JSDOM(fs.readFileSync('popup.html','utf8'), {runScripts:'outside-only'});
+  let calls = 0, fail;
+  w.chrome = {runtime: {sendMessage: async ({action}) => {
+    if (action === 'listOpenSearchTabs') return {tabs:[1,2].map(id => ({id,active:id === 1,ready:true,url:'https://amazon.com/s?k=jar'}))};
+    if (action === 'scanSearchTabs') {
+      calls++;
+      if (calls === 1) return new Promise((_, reject) => { fail = reject; });
+      return {status:'done', tabs:[], items:[{title:'New',asin:'B000000002'}]};
+    }
+    return {status:'idle'};
+  }}, storage:{onChanged:{addListener(){}}}};
+  try {
+    w.eval(fs.readFileSync('popup.js','utf8'));
+    await w.refreshOpenSearchTabs();
+    w.applySearchScanState({status:'done',tabs:[],items:[{title:'Old',asin:'B000000001'}]});
+    assert.equal(w.getSelectedSearchItems().length, 1);
+    const button = w.document.getElementById('btn-scan-search');
+    button.click();
+    w.document.querySelectorAll('.search-tab-checkbox')[1].click();
+    w.document.getElementById('search-tabs-all').click();
+    assert.equal(button.disabled, true);
+    button.click();
+    assert.equal(calls, 1);
+    assert.equal(w.getSelectedSearchItems().length, 0);
+    fail(Error('offline'));
+    await new Promise(setImmediate);
+    assert.equal(w.getSelectedSearchItems().length, 0);
+    assert.equal(button.disabled, false);
+    button.click();
+    await new Promise(setImmediate);
+    assert.equal(w.getSelectedSearchItems()[0].title, 'New');
+  } finally { w.close(); }
+});

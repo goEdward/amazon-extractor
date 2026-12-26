@@ -149,3 +149,14 @@ test('highlights render as paragraphs and each product has its own bullet list',
     dom.window.close();
   }
 });
+
+test('hidden and unrelated product details are excluded from title, highlights and bullets', () => {
+  const result = extract('<div id="centerCol"><span id="productTitle" hidden>Old</span>' +
+    '<h1 class="a-size-large">Current</h1>' +
+    '<div id="itemHighlights"><li hidden>Old highlight</li></div>' +
+    '<div data-asin="B000000002"><div data-feature-name="itemHighlights">Other</div></div>' +
+    '<ul id="feature-bullets"><li>Visible detail</li><li hidden><span class="a-list-item">Old detail</span></li></ul></div>');
+  assert.equal(result.title, 'Current');
+  assert.deepEqual(result.itemHighlights, []);
+  assert.deepEqual(result.bullets, ['Visible detail']);
+});

@@ -7,6 +7,7 @@ let scanPollTimer = null;
 let recoverScan = false;
 let scanVersion = 0;
 let searchVersion = 0;
+let searchLoading = false;
 // Filtering keeps the original objects, including separate rows with the same ASIN.
 const uncheckedSearchRows = new Set();
 let lastScanRenderKey = '';
@@ -755,8 +756,16 @@ document.getElementById('btn-scan-search').addEventListener('click', async () =>
     return;
   }
 
-  ++searchVersion;
+  if (searchLoading) return;
+  const version = ++searchVersion;
   setSearchLoading(true);
+  searchRawItems = [];
+  searchVisibleItems = [];
+  uncheckedSearchRows.clear();
+  const results = document.getElementById('results-search');
+  results.replaceChildren();
+  results.style.display = 'none';
+  updateSearchBottomBar();
   const progress = document.getElementById('progress-search');
   const progressText = document.getElementById('progress-text-search');
   const progressFill = document.getElementById('progress-fill-search');
@@ -768,13 +777,16 @@ document.getElementById('btn-scan-search').addEventListener('click', async () =>
 
   try {
     const state = await sendBackgroundMessage({ action: 'scanSearchTabs', tabIds });
+    if (version !== searchVersion) return;
+    if (!state || !['done', 'error'].includes(state.status)) throw Error('未收到有效扫描结果');
     applySearchScanState(state);
   } catch (e) {
+    if (version !== searchVersion) return;
     progressText.textContent = `扫描失败：${e.message}`;
     progressFill.style.width = '100%';
     showNotice('提取失败：' + e.message);
   } finally {
-    setSearchLoading(false);
+    if (version === searchVersion) setSearchLoading(false);
   }
 });
 
@@ -866,33 +878,34 @@ function renderSearchTabList() {
       else selectedSearchTabIds.delete(tab.id);
       const nextChecked = openSearchTabs.filter(t => t.ready && selectedSearchTabIds.has(t.id)).length;
       summary.textContent = `已开搜索页 (${openSearchTabs.length}) · 已选 ${nextChecked}`;
-      if (scanBtn) scanBtn.disabled = nextChecked === 0;
+      if (scanBtn) scanBtn.disabled = searchLoading || nextChecked === 0;
     });
 
     list.appendChild(row);
   });
 
-  if (scanBtn) scanBtn.disabled = readyCount === 0 || checkedCount === 0;
+  if (scanBtn) scanBtn.disabled = searchLoading || readyCount === 0 || checkedCount === 0;
 }
 
 async function restoreSearchScanState() {
   const version = searchVersion;
   try {
     const state = await sendBackgroundMessage({ action: 'getSearchScanState' });
-    if (version === searchVersion && state && state.status && state.status !== 'idle') {
+    if (!searchLoading && version === searchVersion && state && state.status && state.status !== 'idle') {
       applySearchScanState(state);
     }
   } catch (_) {}
 }
 
 function scanSummary(tabs) {
+  const partial = tabs.filter(tab => tab.error && tab.count);
+  if (partial.length) return '部分结果已跳过：' + [...new Set(tabs.filter(t => t.error).map(t => t.error))].join('；');
   const failed = tabs.filter(tab => tab.error).length;
   return failed ? '扫描结束，成功 ' + (tabs.length - failed) + ' 页，失败 ' + failed + ' 页' : '✓ 完成';
 }
 
 function applySearchScanState(state) {
   if (!state) return;
-  ++searchVersion;
   uncheckedSearchRows.clear();
   searchRawItems = Array.isArray(state.items) ? state.items : [];
   searchLastMeta = {
@@ -1142,7 +1155,9 @@ function updateSearchBottomBar() {
 
 function setSearchLoading(loading) {
   document.getElementById('spinner-search').style.display = loading ? 'block' : 'none';
-  document.getElementById('btn-scan-search').disabled = loading;
+  searchLoading = loading;
+  document.getElementById('btn-scan-search').disabled = loading ||
+    !openSearchTabs.some(t => t.ready && selectedSearchTabIds.has(t.id));
   document.getElementById('search-scan-label').textContent = loading ? '扫描中...' : '🔎 扫描选中搜索页';
 }
 

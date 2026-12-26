@@ -162,3 +162,13 @@ test('unowned thumbnails and dynamic metadata cannot leak into a switched galler
   assert.deepEqual([...w.eval(fs.readFileSync('content.js','utf8')).mainImages], [base+'blue.jpg']);
   w.close();
 });
+
+test("explicit current main image takes priority over unowned stale image", () => {
+  const base = "https://m.media-amazon.com/images/I/";
+  const {window:w} = new JSDOM('<input id=ASIN value=B000000002><img id=landingImage src="'+base+'red.jpg">' +
+    '<div id=imgTagWrapperId data-asin=B000000002><img src="'+base+'blue.jpg"></div>',
+    {url:"https://www.amazon.com/dp/B000000001",runScripts:"outside-only"});
+  w.__amazonExtractMode = "images";
+  assert.deepEqual([...w.eval(fs.readFileSync("content.js","utf8")).mainImages], [base+"blue.jpg"]);
+  w.close();
+});
