@@ -45,8 +45,7 @@
     if (!url) return null;
     try {
       url = url.split('?')[0];
-      url = url.replace(/\._[A-Z0-9_,]+_(\.[a-zA-Z]+)$/, '$1');
-      url = url.replace(/\._[A-Z0-9_,]+_\./, '.');
+      url = url.replace(/\._[a-z0-9_,]+_\./i, '.');
       return url;
     } catch (e) {
       return url;
@@ -255,6 +254,105 @@
 
   // ── Image extraction ─────────────────────────────────────────────
 
+  // Only read media attached to the product's gallery, A+ modules and
+  // customer reviews. The rest of the page contains many unrelated ads.
+  function extractVideos(asin) {
+    const videos = new Map();
+    const clean = value => String(value || '').replace(/\\u([0-9a-f]{4})|\\x([0-9a-f]{2})/gi,
+      (_, u, x) => String.fromCharCode(parseInt(u || x, 16))).replace(/\\([/\\-])/g, '$1').replace(/&amp;/g, '&');
+    function mediaUrl(value) {
+      try {
+        const u = new URL(clean(value), location.href);
+        if (u.protocol !== 'https:' || u.username || u.password || u.port ||
+          !/(^|\.)(media-amazon\.com|images-amazon\.com|ssl-images-amazon\.com|amazonvideo\.com)$/i.test(u.hostname)) return '';
+        return u.href;
+      } catch { return ''; }
+    }
+    function add(source, raw, meta = {}) {
+      const url = mediaUrl(raw);
+      if (!url) return;
+      const path = new URL(url).pathname;
+      const format = path.match(/\.(mp4|m3u8|webm|mov)$/i)?.[1].toLowerCase();
+      if (!format || /(?:\/|[._-])(?:preview|trailerclip)[._/-]/i.test(path)) return;
+      // Amazon publishes the same asset as MP4 in the gallery and HLS in
+      // the player. Prefer the direct file, without inventing a new URL.
+      const key = source + ':' + path.replace(/\/default\.jobtemplate\.[^/]+$/i, '/');
+      const existing = videos.get(key);
+      if (existing && (existing.format !== 'm3u8' || format === 'm3u8')) return;
+      videos.set(key, {
+        source, url, format,
+        title: normalizeText(meta.title || '').slice(0, 140),
+        poster: mediaUrl(meta.slateUrl || meta.videoImageUrl || meta.poster || meta.thumb),
+        duration: String(meta.durationTimestamp || meta.formattedDuration || '').slice(0, 12)
+      });
+    }
+    function json(value) {
+      try { return JSON.parse(value); } catch { return null; }
+    }
+    function ownerMatches(el) {
+      const owner = el.closest('[data-asin]')?.dataset.asin;
+      return !/^[a-z0-9]{10}$/i.test(owner || '') || owner.toUpperCase() === asin;
+    }
+    for (const script of document.querySelectorAll('script:not([src])')) {
+      const text = script.textContent || '';
+      if (!text.includes('colorImages') || !text.includes('videos')) continue;
+      const wrapped = /['"]videos['"]\s*:\s*(?:A\.\$\.parseJSON|JSON\.parse)\(\s*'((?:\\.|[^'\\])*)'\s*\)/.exec(text);
+      const owner = text.match(/['"]mediaAsin['"]\s*:\s*['"]([a-z0-9]{10})['"]/i)?.[1]
+        || text.match(/'asin'\s*:\s*'([a-z0-9]{10})'/i)?.[1] || json(text)?.asin;
+      if (String(owner).toUpperCase() !== asin) continue;
+      const list = wrapped ? json(wrapped[1].replace(/\\'/g, "'"))
+        : json(text.match(/"videos"\s*:\s*(\[[\s\S]*?\])\s*,\s*"(?:videosData|totalVideoCount|title)"/)?.[1]) || json(text)?.videos;
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || (item.productAsin && item.productAsin !== asin)) continue;
+        add('gallery', item.url || item.videoURL || item.videoUrl, item);
+      }
+    }
+
+    const sections = {
+      gallery: '#imageBlock, #main-image-container, #altImages',
+      aplus: '#aplus, .aplus-v2, #aplus3P_feature_div, #aplusBrandStory_feature_div, #dpx-aplus-product-description_feature_div, [id^="btfContent"][id$="_feature_div"]',
+      review: '[data-hook="review"], .review-video, [data-hook="review-video"]'
+    };
+    for (const [source, selector] of Object.entries(sections)) {
+      for (const root of document.querySelectorAll(selector)) {
+        if (!ownerMatches(root)) continue;
+        for (const el of root.querySelectorAll('video, video source, [data-video-url], [data-video-src], input.video-url, .video-url')) {
+          if (!ownerMatches(el)) continue;
+          const player = el.closest('video');
+          const meta = {poster: player?.poster, title: player?.getAttribute('aria-label')};
+          for (const url of [el.getAttribute('src'), el.dataset.src, el.dataset.videoUrl, el.dataset.videoSrc, el.value]) {
+            if (url) add(source, url, meta);
+          }
+        }
+        for (const el of root.querySelectorAll('script:not([src]), [data-video-config], [data-video-player], [data-a-video]')) {
+          if (!ownerMatches(el)) continue;
+          const raw = el.tagName === 'SCRIPT' ? el.textContent :
+            el.dataset.videoConfig || el.dataset.videoPlayer || el.dataset.aVideo;
+          if (!raw) continue;
+          const poster = raw.match(/["']?(?:poster|slateUrl|videoImageUrl)["']?\s*:\s*["']([^"']+)["']/i)?.[1];
+          for (const match of raw.matchAll(/["']?(?:videoUrl|videoSrc|contentUrl|streamingUrl)["']?\s*:\s*["']([^"']+)["']/gi)) {
+            add(source, match[1], {poster});
+          }
+        }
+      }
+    }
+    // The public product-video carousel also holds customer review videos
+    // separate from the visible review cards. Ignore influencer recommendations.
+    for (const el of document.querySelectorAll('[data-video-items]')) {
+      const items = json(el.dataset.videoItems);
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (item?.productAsin !== asin || item.creatorType !== 'Customer' ||
+            !/\/customer-reviews\/[A-Z0-9]+/i.test(item.fullReviewLink || '')) continue;
+        const related = String(item.relatedProductsAsins || '').split(/[\s,]+/).filter(Boolean);
+        if (related.length && !related.includes(asin)) continue;
+        add('review', item.videoURL || item.videoUrl, item);
+      }
+    }
+    return Array.from(videos.values());
+  }
+
   function extractImages() {
     const asin = getAsin();
     const result = {
@@ -262,6 +360,7 @@
       asin,
       mainImages: [],
       aplusImages: [],
+      videos: [],
       error: null
     };
 
@@ -301,6 +400,7 @@
         '#altImages li.item img, #altImages .a-button-thumbnail img, .imageThumbnail img'
       );
       altImgEls.forEach(img => {
+        if (img.closest('.videoThumbnail, .videoBlockIngress')) return;
         if (!currentImage(img) || (variant && !owned(img))) return;
         const src = imageSource(img);
         if (isValidImageUrl(src)) hiResSet.push(toHiRes(src));
@@ -334,23 +434,74 @@
         return null;
       }
 
-      // The full gallery may be a JSON string, while the swatch map has only one photo.
-      // Never run page code or trust the initial gallery after a variant switch.
-      function wrappedGallery(text) {
-        const raw = /'colorImages'\s*:\s*\{\s*'initial'\s*:\s*A\.\$\.parseJSON\('(\[[^']*\])'\)/.exec(text);
-        if (!raw || !landingImg || /'asin'\s*:\s*'([A-Z0-9]{10})'/i.exec(text)?.[1].toUpperCase() !== asin) return;
+      // Selecting a secondary photo hides #landingImage. Match the visible slot
+      // (MAIN, PT01, ...) to its own full-size image, never to a thumbnail ID.
+      const selectedImg = Array.from(document.querySelectorAll(
+        '#imageBlock li.image.selected img, #main-image-container li.image.selected img'
+      )).find(currentImage);
+      const shownImg = selectedImg || landingImg;
+      const slot = shownImg?.closest('li.image')?.className.match(/\bvariant-([A-Z0-9]+)\b/)?.[1];
+      const shown = toHiRes(shownImg?.getAttribute('src'));
+      // A video hides all the photos. Validate its gallery against the visible
+      // photo strip, whose CDN IDs can differ from the full-size image IDs.
+      const videoSelected = !selectedImg && Array.from(document.querySelectorAll(
+        '#main-image-container .vid-slide-height.selected, #imageBlock .videoThumbnail .a-button-selected, ' +
+        '#altImages .videoThumbnail [aria-checked="true"]'
+      )).some(currentImage);
+      let strip;
+      function matchesPhotoStrip(items) {
+        strip ??= Array.from(document.querySelectorAll('#imageBlock .imageThumbnail img, #altImages .imageThumbnail img'))
+          .filter(img => visible(img) && !img.closest('.videoThumbnail, .videoBlockIngress'));
+        return strip.length >= 2 && strip.every((img, index) => {
+          const item = items[index];
+          const thumb = imageSource(img);
+          if (!item || !thumb || !currentImage(img) || (item.asin && String(item.asin).toUpperCase() !== asin)) return false;
+          const position = img.closest('.imageThumbnail').className.match(/\bvariant-([A-Z0-9]+)\b/)?.[1];
+          return (!position || !item.variant || position === item.variant) &&
+            [item.thumb, item.large, item.hiRes].some(url => isValidImageUrl(url) && toHiRes(url) === toHiRes(thumb));
+        });
+      }
+      function matchesGallery(items) {
+        if (!Array.isArray(items)) return false;
+        if (videoSelected) return matchesPhotoStrip(items);
+        if (!shown) return false;
+        return items.some(item => item && (!item.asin || String(item.asin).toUpperCase() === asin)
+          && (!slot || item.variant === slot)
+          && [item.hiRes, item.large].some(url => isValidImageUrl(url) && toHiRes(url) === shown));
+      }
+
+      // Parse the gallery as data only. The swatch map may contain just one photo.
+      function verifiedGallery(text, groups) {
+        if ((!shown && !videoSelected) || !/['"]colorImages['"]\s*:/.test(text)) return;
+        if (groups?.initial && matchesGallery(groups.initial)) {
+          try {
+            if (JSON.parse(text)?.asin?.toUpperCase() === asin) return groups.initial;
+          } catch (_) {}
+        }
+        const raw = /['"]colorImages['"]\s*:\s*\{\s*['"]initial['"]\s*:\s*(?:A\.\$\.parseJSON|JSON\.parse)\(\s*'(\[[^']*\])'\s*\)/.exec(text);
+        if (!raw) return;
+        // An individual photo may carry its own ASIN. Only match the enclosing one.
+        const owner = /['"]asin['"]\s*:\s*['"]([A-Z0-9]{10})['"]/i.exec(text.replace(raw[0], ''))?.[1];
+        if (owner && owner.toUpperCase() !== asin) return;
         try {
           const items = JSON.parse(raw[1]);
-          const main = items.find(item => item?.variant === 'MAIN');
-          const shown = toHiRes(landingImg.getAttribute('src'));
-          if (shown && [main?.hiRes, main?.large].some(url => toHiRes(url) === shown)) return items;
+          if (!owner && (asin !== pathAsin || !matchesPhotoStrip(items))) return;
+          if (matchesGallery(items)) return items;
         } catch (_) {}
       }
 
+      let fullGallery = [];
       for (const script of document.querySelectorAll('script:not([src])')) {
         const text = script.textContent || '';
-        const gallery = wrappedGallery(text);
-        const groups = gallery ? { [asin]: gallery } : parseJsonObjectAfter(text, /['"]colorImages['"]\s*:/);
+        const groups = parseJsonObjectAfter(text, /['"]colorImages['"]\s*:/);
+        const gallery = verifiedGallery(text, groups);
+        if (gallery) {
+          const photos = dedupe(gallery
+            .filter(item => item && (!item.asin || String(item.asin).toUpperCase() === asin))
+            .map(item => toHiRes([item.hiRes, item.large].find(isValidImageUrl))));
+          if (photos.length > fullGallery.length) fullGallery = photos;
+          continue;
+        }
         if (!groups || typeof groups !== 'object') continue;
         let matchedKey = Array.isArray(groups[asin]) ? asin : '';
         if (!matchedKey) {
@@ -367,7 +518,7 @@
         }
         const items = matchedKey
           ? groups[matchedKey]
-          : (asin && !variant && asin === pathAsin && Array.isArray(groups.initial) ? groups.initial : []);
+          : (asin && !variant && !videoSelected && asin === pathAsin && Array.isArray(groups.initial) ? groups.initial : []);
         for (const item of items) {
           if (item && item.asin && String(item.asin).toUpperCase() !== asin) continue;
           const src = [item && item.hiRes, item && item.large].find(isValidImageUrl);
@@ -375,7 +526,10 @@
         }
       }
 
-      result.mainImages = dedupe(hiResSet.filter(isValidImageUrl));
+      // The same photo can have different CDN IDs for the thumb and the original.
+      // Keep the gallery order, including photos behind the last “N+” thumbnail.
+      result.mainImages = fullGallery.length > 1 ? fullGallery :
+        dedupe([...fullGallery, ...hiResSet].filter(isValidImageUrl));
 
       // ── A+ images ─────────────────────────────────────────────────
       const aplusUrls = [];
@@ -391,13 +545,50 @@
       if (!aplusUrls.length) collectAplus('#productDescription img, .aplus-module img');
       result.aplusImages = dedupe(aplusUrls.filter(isValidImageUrl));
 
-      if (result.mainImages.length === 0 && result.aplusImages.length === 0)
-        result.error = '未提取到图片，请确认页面已完全加载';
+      result.videos = extractVideos(asin);
+      if (!result.mainImages.length && !result.aplusImages.length && !result.videos.length)
+        result.error = '暂未找到商品图片，请确认当前商品图库可见后重试';
 
     } catch (e) {
       result.error = e.message;
     }
     return result;
+  }
+
+  // Image scripts run at document start for URL/ASIN input. Only retry a
+  // missing gallery, or a real lazy A+ section. Never wait for window.load.
+  function readAvailableImages() {
+    const first = extractImages();
+    const pendingAplus = () => document.querySelector(
+      '#aplus[aria-busy="true"], #aplus_feature_div[data-a-ajax], #aplus3P_feature_div[data-a-ajax], ' +
+      ':is(#aplus, .aplus-v2, #aplus3P_feature_div, #aplusBrandStory_feature_div) :is(.a-spinner-wrapper, img[data-src], img[data-a-lazy-src])'
+    );
+    if (first.aplusImages.length || (first.mainImages.length && !pendingAplus()) ||
+        (first.videos.length && !first.mainImages.length)) return first;
+    return (async () => {
+      let data = first;
+      const deadline = Date.now() + 6500;
+      let scroll, detailDeadline = deadline;
+      try {
+        while (!data.aplusImages.length && Date.now() < deadline) {
+          if (data.mainImages.length) {
+            const pending = pendingAplus();
+            if (!pending || Date.now() >= detailDeadline) break;
+            if (!scroll) {
+              scroll = [window.scrollX, window.scrollY];
+              detailDeadline = Date.now() + 1200;
+              pending.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+            }
+          }
+          await new Promise(resolve => setTimeout(resolve, 120));
+          if (getAsin() !== first.asin) return { error: '扫描期间商品变体已变化，请重新提取' };
+          data = extractImages();
+        }
+        return data;
+      } finally {
+        if (scroll) window.scrollTo({ left: scroll[0], top: scroll[1], behavior: 'instant' });
+      }
+    })();
   }
 
   // ── Search results extraction ────────────────────────────────────
@@ -631,11 +822,34 @@
 
   // Dispatch by injected mode variable
   const mode = window.__amazonExtractMode || 'text';
-  if (mode !== 'search' && !getAsin()) return {
-    error: '变体标识冲突或缺失，请待商品页刷新后重试', asin: '', mainImages: [], aplusImages: [], bullets: []
-  };
-  if (mode === 'images') return extractImages();
-  if (mode === 'search') return extractSearchResults();
-  return extractTextData();
+  function extractCurrent() {
+    if (mode === 'images' && (/^\/(?:checkpoint|errors\/validateCaptcha|ap\/signin)(?:\/|$)/i.test(location.pathname)
+        || document.querySelector('form[action*="validateCaptcha"], #captchacharacters'))) {
+      return { error: 'Amazon 已转到验证或登录页面，未提取商品内容', blocked: true };
+    }
+    if (mode !== 'search' && !getAsin()) return {
+      error: '变体标识冲突或缺失，请待商品页刷新后重试', asin: '', mainImages: [], aplusImages: [], bullets: []
+    };
+    if (mode === 'images') return readAvailableImages();
+    if (mode === 'search') return extractSearchResults();
+    return extractTextData();
+  }
+
+  // A temporary tab can expose just a small first image before the parser
+  // reaches the full gallery, A+ and review widgets. Don't close it on that image.
+  if (mode === 'images' && window.__amazonExtractFromInput && document.readyState === 'loading') {
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        document.removeEventListener('readystatechange', finish);
+        resolve(document.readyState === 'loading'
+          ? { error: '商品详情仍在加载，暂未取得完整图库，请重试' }
+          : extractCurrent());
+      };
+      const timer = setTimeout(finish, 8000);
+      document.addEventListener('readystatechange', finish, { once: true });
+    });
+  }
+  return extractCurrent();
 
 })();

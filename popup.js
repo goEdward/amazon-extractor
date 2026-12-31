@@ -1,4 +1,5 @@
-// popup.js — v2.1.1
+const extensionVersion = chrome.runtime.getManifest?.().version;
+if (extensionVersion) document.querySelector('.header-sub').textContent = 'v' + extensionVersion;
 
 let allResults = [];
 let textResultsByPanel = { scan: [], url: [] };
@@ -105,7 +106,10 @@ document.querySelectorAll('.sub-tab').forEach(btn => {
 });
 
 // ── Scan open tabs (text) ─────────────────────────────────────────
-document.getElementById('btn-scan').addEventListener('click', async () => {
+document.getElementById('btn-scan').addEventListener('click', () => scanOpenTabs('text'));
+document.getElementById('btn-scan-asin').addEventListener('click', () => scanOpenTabs('asin'));
+
+async function scanOpenTabs(mode) {
   clearNotice();
   setLoading('scan', true);
   ++scanVersion;
@@ -123,7 +127,10 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
   lastScanRenderKey = '';
   document.getElementById('empty-scan').style.display = 'none';
   try {
-    const state = await sendBackgroundMessage({ action: 'startOpenTabsScan' });
+    const version = scanVersion;
+    const state = await sendBackgroundMessage({ action: 'startOpenTabsScan', mode });
+    // A URL-only scan may have already finished via storage.onChanged.
+    if (version !== scanVersion) return;
     if (state && state.error && !state.status) {
       applyOpenTabsScanState({ status: 'error', error: state.error, results: [] });
       return;
@@ -134,15 +141,38 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
     setLoading('scan', false);
     showNotice('提取失败：' + e.message);
   }
-});
+}
 
 // ── URL extraction (text) ─────────────────────────────────────────
-document.getElementById('btn-extract-url').addEventListener('click', async () => {
+const asinSite = document.getElementById('asin-site');
+const imageSite = document.getElementById('img-site');
+for (const pattern of chrome.runtime.getManifest?.().host_permissions || []) {
+  const domain = pattern.match(/^\*:\/\/\*\.(amazon\.[a-z.]+)\/\*$/)?.[1];
+  if (domain && domain !== 'amazon.com') {
+    for (const select of [asinSite, imageSite]) select.add(new Option(domain, domain));
+  }
+}
+
+function parseProductInput(raw, domain = 'amazon.com') {
+  const input = raw.replace(/(^|[\s,;，；、])ASIN\s*[:：]\s*/gi, '$1');
+  // A tracking query can contain commas. Split there only before another product.
+  const separator = /[\s，；、]+|[,;](?=https?:\/\/|(?:www\.)?amazon\.|[a-z0-9]{10}(?:[,;\s，；、]|$))/i;
+  const parts = input.split(separator).flatMap(item => item.includes('?') ? [item] : item.split(/[,;]/));
+  return parts.filter(Boolean).map(value => {
+    if (/^[a-z0-9]{10}$/i.test(value)) return `https://www.${domain}/dp/${value.toUpperCase()}`;
+    if (/^(?:www\.)?amazon\.[a-z.]+\//i.test(value)) return 'https://' + value;
+    return value;
+  });
+}
+
+document.getElementById('btn-extract-url').addEventListener('click', () => extractInput('text'));
+document.getElementById('btn-url-asin').addEventListener('click', () => extractInput('asin'));
+
+async function extractInput(mode) {
   clearNotice();
   const raw = document.getElementById('url-input').value.trim();
-  if (!raw) { showNotice('请输入至少一个亚马逊商品链接'); return; }
-  const urls = raw.split('\n').map(u => u.trim()).filter(Boolean);
-  if (!urls.length) { showNotice('未识别到有效链接'); return; }
+  const urls = parseProductInput(raw, asinSite.value);
+  if (!urls.length) { showNotice('请输入亚马逊商品链接或 ASIN'); return; }
 
   setLoading('url', true);
   clearResults('url');
@@ -151,6 +181,22 @@ document.getElementById('btn-extract-url').addEventListener('click', async () =>
   const pt = document.getElementById('progress-text-url');
   const pf = document.getElementById('progress-fill-url');
   pw.style.display = 'block';
+
+  if (mode === 'asin') {
+    try {
+      const rows = await sendBackgroundMessage({ action: 'extractFromUrls', urls, mode });
+      if (!Array.isArray(rows)) throw Error(rows?.error || '后台返回结果为空');
+      pt.textContent = `去重后共 ${rows.filter(r => r.asin).length} 个 ASIN`;
+      pf.style.width = '100%';
+      renderResults('url', rows);
+    } catch (e) {
+      pw.style.display = 'none';
+      showNotice('提取失败：' + e.message);
+    } finally {
+      setLoading('url', false);
+    }
+    return;
+  }
 
   const results = [];
   for (let i = 0; i < urls.length; i++) {
@@ -171,33 +217,205 @@ document.getElementById('btn-extract-url').addEventListener('click', async () =>
   } finally {
     setLoading('url', false);
   }
+}
+
+// ── Images: both sources feed the same per-product image grids ──────────────
+const imageInput = document.getElementById('img-input');
+const imagePicker = document.getElementById('img-product');
+const imageStatus = document.getElementById('img-status');
+const imageResults = [];
+document.getElementById('btn-scan-images').addEventListener('click', () => extractImages(false));
+document.getElementById('btn-input-images').addEventListener('click', () => extractImages(true));
+imagePicker.addEventListener('change', () => {
+  imgData.selection = { main: new Set(selectedMainIdxs), aplus: new Set(selectedAplusIdxs), tab: currentSubTab };
+  showImageProduct(imageResults[imagePicker.selectedIndex]);
 });
 
-// ── Image extraction from active tab ────────────────────────────
-document.getElementById('btn-scan-images').addEventListener('click', async () => {
+async function extractImages(fromInput) {
   clearNotice();
-  setImgLoading(true);
+  const urls = fromInput ? [...new Set(parseProductInput(imageInput.value.trim(), imageSite.value)
+    .map(url => url.replace(/^detail\.1688\.com\//i, 'https://detail.1688.com/')))] : [null];
+  if (!urls.length) {
+    showNotice('请粘贴商品链接或输入 10 位 ASIN');
+    imageInput.focus();
+    return;
+  }
+  setImgLoading(true, fromInput);
+  imageResults.length = 0;
+  imagePicker.replaceChildren();
+  imagePicker.hidden = true;
+  imageStatus.textContent = '';
   resetImageGrids();
   try {
-    const data = await sendBackgroundMessage({ action: 'extractImagesFromActiveTab' });
-    if (data.error) {
-      setImgLoading(false);
-      showNotice(data.error);
-      return;
+    const isOffer = url => /^https?:\/\/detail\.1688\.com\/offer\/\d+\.html\/?(?:[?#]|$)/i.test(url);
+    // Optional host access must be requested during the button's user gesture.
+    let offerError = '';
+    if (urls.some(isOffer)) {
+      try {
+        const allowed = await chrome.permissions.request({ origins: ['https://detail.1688.com/*'] });
+        if (!allowed) offerError = '未授权 1688 详情页访问，可打开商品后使用「提取当前页图片」';
+      } catch (e) {
+        offerError = '无法申请 1688 详情页权限：' + e.message;
+      }
     }
-    imgData = data;
-    renderImageGrid('main', data.mainImages || []);
-    renderImageGrid('aplus', data.aplusImages || []);
-    // Update counts in sub-tabs
-    document.getElementById('main-count').textContent =
-      data.mainImages.length ? `(${data.mainImages.length})` : '';
-    document.getElementById('aplus-count').textContent =
-      data.aplusImages.length ? `(${data.aplusImages.length})` : '';
+    let displayed = false;
+    const blockedSites = new Set();
+    for (const [index, url] of urls.entries()) {
+      if (fromInput) document.getElementById('btn-input-images').textContent =
+        `提取中 ${index + 1}/${urls.length} · 请保持打开`;
+      let data;
+      try {
+        const host = url?.match(/^https?:\/\/(?:www\.)?([^/]+)/i)?.[1].toLowerCase();
+        if (host && blockedSites.has(host)) throw Error('该站点需要验证，已跳过本次请求');
+        if (isOffer(url) && offerError) throw Error(offerError);
+        data = await sendBackgroundMessage(fromInput
+          ? { action: 'extractImagesFromUrl', url }
+          : { action: 'extractImagesFromActiveTab' });
+        if (host && data?.blocked) blockedSites.add(host);
+        if (!data || data.error) throw Error(data?.error || '后台返回结果为空');
+      } catch (e) {
+        data = { error: e.message };
+      }
+      const mainImages = data.mainImages || [];
+      const aplusImages = data.detailImages || data.aplusImages || [];
+      const site = (data.url || url || '').match(/^https?:\/\/(?:www\.)?([^/]+)/i)?.[1];
+      const label = data.offerId ? `1688 · ${data.offerId}`
+        : data.asin ? `${site || 'Amazon'} · ${data.asin}` : truncate(url, 40) || '当前页';
+      const summary = data.error ? '提取失败' : `${mainImages.length + aplusImages.length} 张` +
+        (data.videos?.length ? ` · ${data.videos.length} 段视频` : '');
+      imageResults.push({ ...data, mainImages, aplusImages, label });
+      imagePicker.add(new Option(`${index + 1}. ${label} · ${summary}`, String(index)));
+      // Show the first usable gallery immediately. Later completions must not
+      // reset the user's selected product or checkboxes.
+      if (!displayed && (!data.error || index === urls.length - 1)) {
+        imagePicker.selectedIndex = data.error ? 0 : index;
+        imagePicker.hidden = urls.length < 2;
+        showImageProduct(imageResults[imagePicker.selectedIndex]);
+        displayed = true;
+      }
+    }
+    const failed = imageResults.filter(item => item.error).length;
+    if (failed && imageResults.length > 1) showNotice(`${failed} 件提取失败，可切换商品查看原因`);
   } catch (e) { showNotice('提取失败：' + e.message); }
   finally { setImgLoading(false); }
-});
+}
 
-function renderImageGrid(type, urls) {
+function showImageProduct(data) {
+  imgData = data;
+  imageStatus.textContent = data.error || (imagePicker.hidden ? data.label : '');
+  document.getElementById('main-name').textContent = data.offerId ? '主图 / 规格图' : '主图 / 副图';
+  document.getElementById('aplus-name').textContent = data.offerId ? '详情图' : 'A+ 图片';
+  document.getElementById('main-hint').textContent = data.error ? '请检查商品链接或 ASIN 后重试' : '未找到商品主图';
+  document.getElementById('aplus-hint').textContent = data.offerId
+    ? '未找到详情图，请展开商品详情后重新提取' : '未找到 A+ 图片';
+  renderImageGrid('main', data.mainImages, data.selection?.main);
+  renderImageGrid('aplus', data.aplusImages, data.selection?.aplus);
+  renderVideos(data);
+  const tab = data.selection?.tab || (data.mainImages.length || data.error ? 'main' : data.aplusImages.length ? 'aplus' : 'video');
+  document.querySelector(`.sub-tab[data-sub="${tab}"]`).click();
+}
+
+function renderVideos(data) {
+  const videos = data.videos || [];
+  const list = document.getElementById('video-list');
+  document.querySelector('[data-sub="video"]').hidden = !!data.offerId;
+  document.getElementById('video-count').textContent = videos.length ? `(${videos.length})` : '';
+  list.replaceChildren();
+  list.scrollTop = 0;
+  if (!videos.length) {
+    const message = document.createElement('div');
+    message.className = 'img-empty';
+    message.textContent = data.asin ? '本页未提供可提取的主图、A+ 或评论视频' : '提取后可查看 Amazon 商品视频';
+    list.append(message);
+    return;
+  }
+  const groups = { gallery: '主图 / 副图', aplus: 'A+ / 商品介绍', review: '买家评论' };
+  function action(label, fn) {
+    const button = document.createElement('button');
+    button.className = 'btn-sm';
+    button.textContent = label;
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        button.textContent = await fn(button);
+        setTimeout(() => { button.textContent = label; button.disabled = false; }, 1500);
+      } catch (e) {
+        button.textContent = label;
+        button.disabled = false;
+        showNotice(e.message);
+      }
+    });
+    return button;
+  }
+  const copy = async urls => {
+    if (!await copyText(urls.join('\n'))) throw Error('复制失败，请检查剪贴板权限');
+    return '已复制';
+  };
+  const tools = document.createElement('div');
+  tools.className = 'video-tools';
+  const hint = document.createElement('span');
+  hint.className = 'video-hint';
+  hint.textContent = videos.some(v => v.format === 'm3u8')
+    ? 'M3U8 可保存为 TS，下载时请保持弹窗打开。' : '仅显示本页提供的视频。';
+  tools.append(hint, action('复制全部链接', () => copy(videos.map(v => v.url))));
+  list.append(tools);
+  for (const [source, name] of Object.entries(groups)) {
+    const group = videos.filter(video => video.source === source);
+    if (!group.length) continue;
+    const heading = document.createElement('h3');
+    heading.className = 'video-group';
+    heading.textContent = `${name} · ${group.length}`;
+    list.append(heading);
+    group.forEach((video, index) => {
+      const row = document.createElement('div');
+      row.className = 'video-item';
+      if (video.poster) {
+        const poster = document.createElement('img');
+        poster.alt = '';
+        poster.loading = 'lazy';
+        poster.referrerPolicy = 'no-referrer';
+        poster.src = video.poster;
+        poster.addEventListener('error', () => poster.remove());
+        row.append(poster);
+      }
+      const info = document.createElement('div');
+      const title = document.createElement('p');
+      title.textContent = title.title = video.title || `${name}视频 ${index + 1}`;
+      const details = document.createElement('small');
+      details.textContent = [video.format.toUpperCase(), video.duration].filter(Boolean).join(' · ');
+      info.append(title, details);
+      row.append(info, action('复制链接', () => copy([video.url])));
+      if (video.format === 'm3u8') {
+        row.append(action('下载 TS', async button => {
+          button.textContent = '准备中';
+          const blob = await loadHlsVideo(video.url, (done, total) => {
+            button.textContent = `${done}/${total}`;
+          });
+          const url = URL.createObjectURL(blob);
+          try {
+            const filename = `Amazon_${data.asin}/video_${source}_${String(index + 1).padStart(2, '0')}.ts`;
+            const id = await chrome.downloads.download({url, filename, saveAs: false});
+            if (!Number.isInteger(id) || id < 0) throw Error('无法启动视频下载');
+            return '已发起';
+          } finally {
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+          }
+        }));
+      } else {
+        row.append(action('下载', async () => {
+          const reply = await sendBackgroundMessage({
+            action: 'downloadVideo', asin: data.asin, source, index: index + 1, url: video.url
+          });
+          if (!reply?.downloaded) throw Error(reply?.error || '无法启动视频下载');
+          return '已发起';
+        }));
+      }
+      list.append(row);
+    });
+  }
+}
+
+function renderImageGrid(type, urls, previous) {
   const grid = document.getElementById(`grid-${type}`);
   const empty = document.getElementById(`empty-${type}`);
   const labelWrap = document.getElementById(`${type}-label`);
@@ -205,7 +423,9 @@ function renderImageGrid(type, urls) {
   const selectedSet = type === 'main' ? selectedMainIdxs : selectedAplusIdxs;
 
   grid.innerHTML = '';
+  grid.parentElement.scrollTop = 0;
   selectedSet.clear();
+  document.getElementById(`${type}-count`).textContent = urls.length ? `(${urls.length})` : '';
 
   if (!urls.length) {
     empty.style.display = 'block';
@@ -216,18 +436,19 @@ function renderImageGrid(type, urls) {
 
   empty.style.display = 'none';
   labelWrap.style.display = 'flex';
-  labelText.textContent = type === 'main' ? `主图/副图 共 ${urls.length} 张` : `A+ 图片 共 ${urls.length} 张`;
+  labelText.textContent = `${document.getElementById(`${type}-name`).textContent} 共 ${urls.length} 张`;
 
   urls.forEach((url, idx) => {
     const tile = document.createElement('div');
-    tile.className = 'img-tile selected';
+    const checked = !previous || previous.has(idx);
+    tile.className = checked ? 'img-tile selected' : 'img-tile';
     tile.dataset.idx = idx;
     tile.dataset.url = url;
-    selectedSet.add(idx);
+    if (checked) selectedSet.add(idx);
 
     tile.innerHTML = `
       <img src="${escapeHtml(url)}" loading="lazy">
-      <div class="tile-check">✓</div>
+      <div class="tile-check">${checked ? '✓' : ''}</div>
       <div class="tile-idx">${idx + 1}</div>
     `;
     const imgEl = tile.querySelector('img');
@@ -319,6 +540,7 @@ function offerScanRecovery() {
   stopScanPolling();
   recoverScan = true;
   setLoading('scan', false);
+  document.getElementById('btn-scan-asin').disabled = true;
   document.getElementById('scan-label').textContent = '重新获取扫描进度';
   document.getElementById('progress-text-scan').textContent = '暂时无法获取进度，后台扫描可能仍在运行。';
 }
@@ -352,7 +574,11 @@ function stopScanPolling() {
 }
 
 function resetImageGrids() {
+  renderVideos({});
+  document.getElementById('main-name').textContent = '主图 / 副图';
+  document.getElementById('aplus-name').textContent = 'A+ / 详情图';
   ['main', 'aplus'].forEach(type => {
+    document.getElementById(`${type}-hint`).textContent = '点击上方按钮提取图片';
     document.getElementById(`grid-${type}`).innerHTML = '';
     document.getElementById(`empty-${type}`).style.display = 'block';
     document.getElementById(`${type}-label`).style.display = 'none';
@@ -402,6 +628,7 @@ document.getElementById('btn-download-imgs').addEventListener('click', async () 
       action: 'downloadImages',
       urls,
       asin: imgData.asin || '',
+      offerId: imgData.offerId,
       prefix
     });
     if (res.error) throw Error(res.error);
@@ -432,10 +659,11 @@ document.getElementById('btn-copy-img-url').addEventListener('click', async () =
 });
 
 function getSelectedImageUrls() {
+  if (currentSubTab === 'video') return { urls: [] };
   const isMain = currentSubTab === 'main';
   const selectedSet = isMain ? selectedMainIdxs : selectedAplusIdxs;
   const allUrls = isMain ? imgData.mainImages : imgData.aplusImages;
-  const prefix = isMain ? 'main' : 'aplus';
+  const prefix = isMain ? 'main' : (imgData.offerId ? 'detail' : 'aplus');
   const urls = Array.from(selectedSet).sort((a, b) => a - b).map(i => allUrls[i]).filter(Boolean);
   return { urls, prefix };
 }
@@ -445,7 +673,7 @@ function updateImgBottomBar() {
   const countEl = document.getElementById('img-sel-count');
   const content = document.querySelector('.content');
   const selectedSet = currentSubTab === 'main' ? selectedMainIdxs : selectedAplusIdxs;
-  const n = selectedSet.size;
+  const n = currentSubTab === 'video' ? 0 : selectedSet.size;
   if (n > 0 && currentPanel === 'images') {
     bar.classList.add('visible');
     content.classList.add('has-bottom-bar');
@@ -480,7 +708,8 @@ function renderResults(panel, results, preserve = false) {
   wrap.innerHTML = '';
   wrap.style.display = 'flex';
 
-  const successCount = results.filter(r => !r.error && r.title).length;
+  const hasResult = item => !item.error && (item.asinOnly ? item.asin : item.title);
+  const successCount = results.filter(hasResult).length;
   const header = document.createElement('div');
   header.className = 'results-header';
   header.innerHTML = `
@@ -514,7 +743,7 @@ function renderResults(panel, results, preserve = false) {
     }
     const card = document.createElement('div');
     card.className = 'product-card' + (item.error ? ' error-card' : '');
-    const hasData = !item.error && item.title;
+    const hasData = hasResult(item);
     const highlights = getItemHighlights(item);
     const hasDetails = item.bullets.length || highlights.length;
     card.innerHTML = `
@@ -523,9 +752,9 @@ function renderResults(panel, results, preserve = false) {
         <div class="card-title">${
           item.error
             ? `<span style="color:#6b7585;font-size:11px;">${escapeHtml(truncate(item.url, 50))}</span>`
-            : (`Item Name: ${escapeHtml(item.itemName || item.title)}`)
+            : item.asinOnly ? escapeHtml(item.asin) : `Item Name: ${escapeHtml(item.itemName || item.title)}`
         }</div>
-        ${item.asin ? `<span class="card-asin">${escapeHtml(item.asin)}</span>` : ''}
+        ${item.asin && !item.asinOnly ? `<span class="card-asin">${escapeHtml(item.asin)}</span>` : ''}
         ${hasData && hasDetails ? `<button class="toggle-btn">详情 ▾</button>` : ''}
       </div>
       ${item.error ? `<div class="card-error">⚠ ${escapeHtml(item.error)}</div>` : ''}
@@ -600,6 +829,7 @@ document.getElementById('copy-btn').addEventListener('click', async () => {
   if (!items.length) { showNotice('请至少选择一条商品'); return; }
 
   const text = formatOutput(items, format);
+  if (format === 'asin_only' && !text) { showNotice('所选商品没有可复制的 ASIN'); return; }
   if (!text.trim()) return;
   if (!await copyText(text)) {
     showNotice('复制失败，请检查剪贴板权限后重试');
@@ -608,11 +838,16 @@ document.getElementById('copy-btn').addEventListener('click', async () => {
   const btn = document.getElementById('copy-btn');
   const label = document.getElementById('copy-label');
   btn.classList.add('copied');
-  label.textContent = `✓ 已复制 (${items.length})`;
-  setTimeout(() => { btn.classList.remove('copied'); label.textContent = '📋 复制'; }, 2000);
+  const count = format === 'asin_only' ? text.split('\n').length : items.length;
+  label.textContent = `✓ 已复制 (${count})`;
+  setTimeout(() => { btn.classList.remove('copied'); updateBottomBar(); }, 2000);
 });
 
 function formatOutput(items, format) {
+  if (format === 'asin_only') {
+    const asins = items.map(item => String(item.asin || '').trim().toUpperCase());
+    return [...new Set(asins.filter(asin => /^[A-Z0-9]{10}$/.test(asin)))].join('\n');
+  }
   if (format === 'json') {
     return JSON.stringify(items.map(i => {
       const highlights = getItemHighlights(i);
@@ -697,6 +932,16 @@ function updateBottomBar() {
   imgBar.classList.remove('visible');
   if (searchBar) searchBar.classList.remove('visible');
   const items = getSelectedTextItems();
+  const format = document.getElementById('format-select');
+  const asinOnly = Boolean(textResultsByPanel[currentPanel]?.[0]?.asinOnly);
+  if (asinOnly && !format.disabled) {
+    format.dataset.previous = format.value;
+    format.value = 'asin_only';
+    format.disabled = true;
+  } else if (!asinOnly && format.disabled) {
+    format.disabled = false;
+    format.value = format.dataset.previous || 'structured';
+  }
   const label = document.getElementById('copy-label');
   if (items.length > 0) {
     bar.classList.add('visible');
@@ -1189,15 +1434,20 @@ function setLoading(panel, loading) {
   const labelId = isUrl ? 'url-label' : 'scan-label';
   document.getElementById(spinnerId).style.display = loading ? 'block' : 'none';
   document.getElementById(btnId).disabled = loading;
+  document.getElementById(isUrl ? 'btn-url-asin' : 'btn-scan-asin').disabled = loading;
+  if (isUrl) asinSite.disabled = loading;
   document.getElementById(labelId).textContent = loading
     ? '提取中...'
     : (isUrl ? '⚡ 开始提取' : '🔍 扫描已开标签页');
 }
 
-function setImgLoading(loading) {
-  document.getElementById('spinner-img').style.display = loading ? 'block' : 'none';
+function setImgLoading(loading, fromInput = false) {
+  document.getElementById('spinner-img').style.display = loading && !fromInput ? 'block' : 'none';
   document.getElementById('btn-scan-images').disabled = loading;
-  document.getElementById('img-label').textContent = loading ? '提取中...' : '🖼 提取当前页面图片';
+  document.getElementById('btn-input-images').disabled = loading;
+  imageSite.disabled = imageInput.disabled = loading;
+  document.getElementById('img-label').textContent = loading && !fromInput ? '提取中...' : '提取当前页';
+  document.getElementById('btn-input-images').textContent = loading && fromInput ? '提取中...' : '按链接 / ASIN 提取';
 }
 
 function clearResults(panel) {

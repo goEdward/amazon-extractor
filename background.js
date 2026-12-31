@@ -10,7 +10,7 @@ const tabInjectionLocks = new Map();
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   let task;
   if (msg.action === "startOpenTabsScan") {
-    task = startOpenTabsScan();
+    task = startOpenTabsScan(msg.mode);
   } else if (msg.action === "getOpenTabsScanState") {
     task = getOpenTabsScanState();
   } else if (msg.action === "listOpenSearchTabs") {
@@ -25,8 +25,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     task = extractFromOpenTabs(msg.mode || 'text');
   } else if (msg.action === "extractImagesFromActiveTab") {
     task = extractImagesFromActiveTab();
+  } else if (msg.action === "extractImagesFromUrl") {
+    task = extractImagesFromUrl(msg.url);
   } else if (msg.action === "downloadImages") {
-    task = downloadImages(msg.urls, msg.asin, msg.prefix);
+    task = downloadImages(msg.urls, msg.asin, msg.prefix, msg.offerId);
+  } else if (msg.action === "downloadVideo") {
+    task = downloadVideo(msg);
   } else {
     return false;
   }
@@ -39,14 +43,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 let scanStarting = null;
-function startOpenTabsScan() {
+function startOpenTabsScan(mode = 'text') {
   if (scanStarting) return scanStarting;
   if (openTabsScanPromise) return getOpenTabsScanState();
-  scanStarting = initializeScan().finally(() => { scanStarting = null; });
+  scanStarting = initializeScan(mode).finally(() => { scanStarting = null; });
   return scanStarting;
 }
 
-async function initializeScan() {
+async function initializeScan(mode) {
   const initial = {
     status: 'running',
     type: 'open_tabs',
@@ -60,7 +64,7 @@ async function initializeScan() {
   };
   await setOpenTabsScanState(initial);
 
-  openTabsScanPromise = runOpenTabsScanJob()
+  openTabsScanPromise = runOpenTabsScanJob(mode)
     .catch(async e => {
       const failed = {
         ...(await getOpenTabsScanState()),
@@ -110,8 +114,16 @@ function setOpenTabsScanState(state) {
   return write;
 }
 
-async function runOpenTabsScanJob() {
+async function runOpenTabsScanJob(mode) {
   const tabs = await chrome.tabs.query({});
+  if (mode === 'asin') {
+    const results = asinRows(tabs.map(tab => tab.url), false);
+    await setOpenTabsScanState({
+      type: 'open_tabs', status: 'done', results, total: results.length,
+      completed: results.length, startedAt: Date.now(), updatedAt: Date.now()
+    });
+    return results;
+  }
   const amazonProductTabs = tabs.filter(tab => tab.url && isAmazonProductUrl(tab.url));
   const amazonTabs = amazonProductTabs.filter(isTabReadyForScan);
   const skippedUnavailable = amazonProductTabs.length - amazonTabs.length;
@@ -337,8 +349,10 @@ function describeSearchTab(tab, activeTabId) {
 async function extractFromOpenTabs(mode = 'text') {
   try {
     const tabs = await chrome.tabs.query({});
+    if (mode === 'asin') return asinRows(tabs.map(tab => tab.url), false);
     const amazonTabs = tabs.filter(
-      tab => tab.url && isAmazonProductUrl(tab.url) && isTabReadyForScan(tab)
+      tab => tab.url && isAmazonProductUrl(tab.url) &&
+        (mode === 'images' ? !tab.discarded && !tab.frozen : isTabReadyForScan(tab))
     );
     const results = new Array(amazonTabs.length);
     await runWithConcurrency(amazonTabs, 3, async (tab, index) => {
@@ -354,16 +368,38 @@ async function extractFromOpenTabs(mode = 'text') {
   return [];
 }
 
+// URL-only mode also works for discarded tabs and never opens or injects a page.
+function asinRows(urls, reportInvalid = true) {
+  const seen = new Set();
+  const results = [];
+  for (const url of urls) {
+    const asin = amazonProduct(url)?.asin;
+    if (!asin) {
+      if (reportInvalid) results.push({ url, asinOnly: true, error: '未识别到亚马逊商品链接或 10 位 ASIN' });
+    } else if (!seen.has(asin)) {
+      seen.add(asin);
+      results.push({ asin, asinOnly: true });
+    }
+  }
+  return results;
+}
+
 // ── Text: extract from URL list ──────────────────────────────────────────────
 async function extractFromUrls(urls, mode = 'text') {
+  if (mode === 'asin') return asinRows(urls);
   const results = [];
   for (const url of urls) {
     if (!isAmazonProductUrl(url)) {
-      results.push({ url, error: "非亚马逊商品链接，已跳过", title: "", bullets: [] });
+      results.push({ url, error: "未识别到亚马逊商品链接或 10 位 ASIN", title: "", bullets: [] });
       continue;
     }
     let tab = null;
     try {
+      if (mode === 'images') {
+        const data = await extractImagesFromUrl(url);
+        results.push({ url, title: '', bullets: [], ...data, source: 'url_input' });
+        continue;
+      }
       tab = await chrome.tabs.create({ url, active: false });
       await waitForTabLoad(tab.id);
       const data = mode === 'text'
@@ -379,51 +415,67 @@ async function extractFromUrls(urls, mode = 'text') {
   return results;
 }
 
-// ── Images: extract from the currently active/focused tab ───────────────────
+// ── Images: active tab or an isolated, short-lived background tab ────────────
 async function extractImagesFromActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tab) return { error: '未找到活动标签页', mainImages: [], aplusImages: [] };
+  return extractImagesFromTab(tab);
+}
+
+async function extractImagesFromUrl(input) {
+  const offerId = get1688OfferId(input);
+  const product = amazonProduct(input);
+  if (!offerId && !product) return { error: '请输入 Amazon 商品链接、10 位 ASIN 或 1688 商品详情链接' };
+  // Only open a product detail URL. Discard tracking parameters and redirect paths.
+  const url = offerId ? `https://detail.1688.com/offer/${offerId}.html`
+    : `https://www.${amazonMarketplace(product.host)}/dp/${product.asin}`;
+  const tab = await chrome.tabs.create({ url, active: false });
   try {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (!tab) return { error: '未找到活动标签页', mainImages: [], aplusImages: [] };
-    if (!isAmazonProductUrl(tab.url)) {
-      return { error: '当前标签页不是亚马逊商品页面', mainImages: [], aplusImages: [] };
+    // A newly created tab may still point at about:blank. Wait only for
+    // navigation to commit, not for ads and unrelated resources to finish.
+    const deadline = Date.now() + 15000;
+    while (true) {
+      const current = await chrome.tabs.get(tab.id);
+      if (current.url && current.url !== 'about:blank') break;
+      if (Date.now() >= deadline) throw Error('商品页打开超时，请检查链接后重试');
+      await sleep(100);
     }
-    const current = await ensureTabReady(tab.id);
-    if (!sameProductUrl(tab.url, current.url)) throw Error(PAGE_CHANGED);
-    const product = { url: tab.url };
-    // A+ content is lazy-loaded; scroll to trigger it, then restore scroll position.
-    let savedScroll = null;
-    try {
-      const [pos] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: () => {
-          const prev = { x: window.scrollX, y: window.scrollY };
-          window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' });
-          return prev;
-        }
-      });
-      product.documentId = pos?.documentId;
-      savedScroll = pos && pos.result ? pos.result : null;
-      await sleep(1200);
-      const data = await withTimeout(
-        job => injectAndExtract(tab.id, 'images', job, product),
-        TAB_EXTRACTION_TIMEOUT_MS,
-        `提取超时（${TAB_EXTRACTION_TIMEOUT_MS / 1000} 秒），请重试`
-      );
-      return data;
-    } finally {
-      if (savedScroll) {
-        try {
-          await chrome.scripting.executeScript({
-            target: scriptTarget(tab.id, product.documentId),
-            func: (x, y) => window.scrollTo({ left: x, top: y, behavior: 'instant' }),
-            args: [savedScroll.x, savedScroll.y]
-          });
-        } catch (_) {}
-      }
-    }
-  } catch (e) {
-    return { error: e.message, mainImages: [], aplusImages: [] };
+    return await extractImagesFromTab({ id: tab.id, url }, true);
+  } finally {
+    try { await chrome.tabs.remove(tab.id); } catch (_) {}
   }
+}
+
+async function extractImagesFromTab(tab, fromInput = false) {
+  const offerId = get1688OfferId(tab.url);
+  if (!offerId && !isAmazonProductUrl(tab.url)) {
+    return { error: '请先打开 Amazon 或 1688 商品详情页', mainImages: [], aplusImages: [] };
+  }
+  return withTimeout(async job => {
+    if (!offerId) return injectAndExtract(tab.id, 'images', job, { url: tab.url, fromInput });
+    const current = await ensureTabReady(tab.id, 'images');
+    if (offerId !== get1688OfferId(current.url)) throw Error(PAGE_CHANGED);
+    if (expired(job)) return;
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id }, injectImmediately: true, files: ['images-1688.js']
+    });
+    const data = result?.result;
+    if (data?.error) return data;
+    if (data?.offerId !== offerId || get1688OfferId(data.url) !== offerId) throw Error(PAGE_CHANGED);
+    return data;
+  }, TAB_EXTRACTION_TIMEOUT_MS, '商品图库未就绪，请稍后重新提取');
+}
+
+async function downloadVideo({ url, asin, source, index }) {
+  const u = new URL(url);
+  const ext = u.pathname.match(/\.(mp4|webm|mov)$/i)?.[1].toLowerCase();
+  if (!ext || u.protocol !== 'https:' || u.username || u.password || u.port ||
+      !/(^|\.)(media-amazon\.com|images-amazon\.com|ssl-images-amazon\.com|amazonvideo\.com)$/i.test(u.hostname) ||
+      !/^[A-Z0-9]{10}$/.test(asin) || !['gallery', 'aplus', 'review'].includes(source) ||
+      !Number.isSafeInteger(index) || index < 1) throw Error('不支持该视频下载地址');
+  const filename = `Amazon_${asin}/video_${source}_${String(index).padStart(2, '0')}.${ext}`;
+  const id = await chrome.downloads.download({ url: u.href, filename, saveAs: false });
+  return { downloaded: Number.isInteger(id) && id >= 0 };
 }
 
 // ── Download images to disk ──────────────────────────────────────────────────
@@ -436,8 +488,8 @@ function inferImageExtension(url) {
   return 'jpg';
 }
 
-async function downloadImages(urls, asin, prefix) {
-  const folder = asin ? `Amazon_${asin}` : 'Amazon_images';
+async function downloadImages(urls, asin, prefix, offerId) {
+  const folder = /^\d+$/.test(offerId) ? `1688_${offerId}` : (asin ? `Amazon_${asin}` : 'Amazon_images');
   let attempted = 0, downloaded = 0;
   for (const url of urls) {
     attempted++;
@@ -467,6 +519,15 @@ function withTabLock(tabId, fn) {
 }
 
 const PAGE_CHANGED = '扫描期间商品页已变化，请重新提取';
+function productNavigationError(url) {
+  try {
+    const current = new URL(url);
+    if (isAmazonHostname(current.hostname) && /^\/(?:checkpoint|errors\/validateCaptcha|ap\/signin)(?:\/|$)/i.test(current.pathname)) {
+      return { error: 'Amazon 已转到验证或登录页面，未提取商品内容', blocked: true };
+    }
+  } catch {}
+  return { error: PAGE_CHANGED };
+}
 function scriptTarget(tabId, documentId) {
   return documentId ? { tabId, documentIds: [documentId] } : { tabId };
 }
@@ -474,25 +535,30 @@ function scriptTarget(tabId, documentId) {
 async function injectAndExtract(tabId, mode = 'text', job, product) {
   return withTabLock(tabId, async () => {
     try {
-      const current = await ensureTabReady(tabId);
-      if (product?.url && !sameProductUrl(product.url, current.url)) return { error: PAGE_CHANGED };
+      const current = await ensureTabReady(tabId, mode);
+      if (product?.url && !sameProductUrl(product.url, current.url)) return productNavigationError(current.url);
       if (expired(job)) return;
       // Inject mode flag first
       const injection = await chrome.scripting.executeScript({
         target: scriptTarget(tabId, product?.documentId),
-        func: (m) => { window.__amazonExtractMode = m; },
-        args: [mode]
+        injectImmediately: mode === 'images',
+        func: (m, fromInput) => {
+          window.__amazonExtractMode = m;
+          window.__amazonExtractFromInput = fromInput;
+        },
+        args: [mode, Boolean(product?.fromInput)]
       });
       if (expired(job)) return;
       const documentId = injection?.[0]?.documentId ?? product?.documentId;
       if (product) product.documentId = documentId;
       const res = await chrome.scripting.executeScript({
         target: scriptTarget(tabId, documentId),
+        injectImmediately: mode === 'images',
         files: ['content.js']
       });
       const data = res?.[0]?.result;
       if (product?.url && data?.url && !sameProductUrl(product.url, data.url))
-        return { error: PAGE_CHANGED };
+        return productNavigationError(data.url);
       if (res?.[0]) return data || { error: '提取结果为空' };
       return { error: '注入失败' };
     } catch (e) {
@@ -538,13 +604,13 @@ function normalizeOpenTabResult(data, tab) {
   };
 }
 
-async function ensureTabReady(tabId) {
+async function ensureTabReady(tabId, mode = 'text') {
   const tab = await chrome.tabs.get(tabId);
 
   if (tab.discarded || tab.frozen) {
     throw new Error('休眠或冻结标签页已跳过');
   }
-  if (tab.status !== 'complete') {
+  if (mode !== 'images' && tab.status !== 'complete') {
     throw new Error('标签页尚未加载完成，已跳过');
   }
   return tab;
@@ -658,24 +724,34 @@ async function waitForTabLoad(tabId, timeout = 15000) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-// Compare the marketplace and URL product, not the selected child of a parent page.
-function productKey(url) {
+function get1688OfferId(url) {
   try {
     const u = new URL(url);
-    const asin = u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1];
-    if (asin && isAmazonHostname(u.hostname) && /^https?:$/.test(u.protocol))
-      return u.hostname.replace(/^www\./, '') + '/' + asin.toUpperCase();
+    if (u.hostname === 'detail.1688.com' && /^https?:$/.test(u.protocol))
+      return u.pathname.match(/^\/offer\/(\d+)\.html\/?$/)?.[1] || '';
   } catch {}
   return '';
 }
 
+// Compare the marketplace and URL product, not the selected child of a parent page.
+function amazonProduct(url) {
+  try {
+    const u = new URL(url);
+    const asin = u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:\/|$)/i)?.[1];
+    if (asin && isAmazonHostname(u.hostname) && /^https?:$/.test(u.protocol))
+      return { host: u.hostname.replace(/^www\./, ''), asin: asin.toUpperCase() };
+  } catch {}
+  return null;
+}
+
 function isAmazonProductUrl(url) {
-  return !!productKey(url);
+  return !!amazonProduct(url);
 }
 
 function sameProductUrl(before, after) {
-  const key = productKey(before);
-  return !!key && (before === after || key === productKey(after));
+  const a = amazonProduct(before);
+  const b = amazonProduct(after);
+  return !!a && !!b && a.host === b.host && a.asin === b.asin;
 }
 
 function isAmazonSearchUrl(url) {
@@ -696,9 +772,13 @@ const AMAZON_MARKETPLACE_HOSTS = new Set([
   'amazon.ie', 'amazon.sa'
 ]);
 
-function isAmazonHostname(hostname) {
+function amazonMarketplace(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
-  return Array.from(AMAZON_MARKETPLACE_HOSTS).some(
+  return Array.from(AMAZON_MARKETPLACE_HOSTS).find(
     marketplace => host === marketplace || host.endsWith(`.${marketplace}`)
   );
+}
+
+function isAmazonHostname(hostname) {
+  return !!amazonMarketplace(hostname);
 }

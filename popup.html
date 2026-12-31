@@ -22,7 +22,7 @@
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    width: 500px; min-height: 580px; max-height: 720px;
+    width: 500px; height: 600px;
     background: var(--bg); color: var(--text);
     font-family: var(--sans); font-size: 13px;
     display: flex; flex-direction: column; overflow: hidden;
@@ -33,7 +33,7 @@
     background: var(--surface); border-bottom: 1px solid var(--border);
     padding: 11px 16px; display: flex; align-items: center; gap: 10px; flex-shrink: 0;
   }
-  .header-icon { width: 26px; height: 26px; background: var(--accent); border-radius: 6px; display: flex; align-items: center; justify-content: center; font-size: 15px; }
+  .header-icon { width: 26px; height: 26px; }
   .header-title { font-weight: 700; font-size: 13px; }
   .header-sub { color: var(--muted); font-size: 11px; font-family: var(--mono); margin-left: auto; }
 
@@ -77,8 +77,12 @@
   .btn-primary:hover { opacity: 0.9; }
   .btn-primary:active { transform: scale(0.98); }
   .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+  .extract-actions, .input-options { display: flex; gap: 8px; align-items: stretch; }
+  .extract-actions > :first-child { flex: 1; }
+  .asin-action { border: 1px solid var(--accent-border); background: var(--accent-dim); color: var(--accent); }
+  .input-options { align-items: center; justify-content: space-between; color: var(--text); font-size: 11px; }
+  #asin-site, #img-site { padding: 4px; font-size: 11px; }
 
-  .url-label { font-size: 11px; color: var(--muted); font-family: var(--mono); }
   .url-textarea {
     min-height: 100px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
     color: var(--text); font-family: var(--mono); font-size: 11px; padding: 9px 10px; resize: none; line-height: 1.6;
@@ -133,8 +137,26 @@
   .img-section { display: none; flex-direction: column; flex: 1 1 auto; min-height: 0; }
   .img-section.active { display: flex; }
 
-  .img-scan-area { padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
-  .img-info { background: rgba(52,152,219,0.1); border: 1px solid rgba(52,152,219,0.3); border-radius: 6px; padding: 9px 12px; font-size: 12px; color: #7ab8e8; line-height: 1.5; }
+  .img-scan-area { padding: 8px 16px; display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+  .content.has-bottom-bar:has(#panel-images.active) { padding-bottom: 52px; }
+  #img-input { min-height: 46px; height: 46px; padding: 4px 10px; }
+  #img-input:focus, #img-site:focus, #img-product:focus { border-color: var(--blue); }
+  #btn-scan-images { background: var(--blue); }
+  #btn-input-images { flex: 1; color: #95d1ff; background: #162939; border: 1px solid #275477; }
+  #img-product { width: 100%; flex: none; }
+  #img-status { color: #95d1ff; font-size: 11px; overflow-wrap: anywhere; }
+  #img-status:empty { display: none; }
+  .video-tools, .video-item { display: flex; align-items: center; gap: 8px; }
+  .video-tools { justify-content: space-between; margin: 2px 0 9px; }
+  .video-hint { color: #acb8c9; font-size: 11px; line-height: 1.5; }
+  .video-group { margin: 12px 0 6px; font-size: 12px; color: #95d1ff; }
+  .video-item { background: var(--surface); border: 1px solid var(--border); padding: 8px; border-radius: 7px; margin-bottom: 6px; }
+  .video-item img { width: 80px; height: 46px; border-radius: 4px; object-fit: cover; background: var(--surface2); }
+  .video-item div { flex: 1; min-width: 0; }
+  .video-item p { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .video-item small { display: block; font: 10px var(--mono); color: #acb8c9; margin-top: 5px; }
+  #section-video button { color: var(--text); border-color: #465467; padding: 5px 8px; font-size: 11px; }
+  #section-video button:hover { color: #95d1ff; border-color: var(--blue); }
 
   /* Image grid */
   .img-grid-wrap { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 16px 12px; }
@@ -229,15 +251,15 @@
 <body>
 
 <div class="header">
-  <div class="header-icon">📦</div>
+  <img class="header-icon" src="icons/icon128.png" alt="">
   <div class="header-title">Amazon 内容提取器</div>
-  <div class="header-sub">v2.1.1</div>
+  <div class="header-sub"></div>
 </div>
 
 <div class="tabs">
   <button class="tab-btn active" data-tab="scan">🗂 已开标签页</button>
-  <button class="tab-btn" data-tab="url">🔗 输入链接</button>
-  <button class="tab-btn" data-tab="images">🖼 图片提取</button>
+  <button class="tab-btn" data-tab="url">🔗 链接 / ASIN</button>
+  <button class="tab-btn" data-tab="images">🖼 图片 / 视频</button>
   <button class="tab-btn" data-tab="search">🔎 搜索页</button>
 </div>
 
@@ -251,11 +273,14 @@
   <!-- ── Scan Panel ── -->
   <div class="panel active" id="panel-scan">
     <div class="pad">
-      <div class="info-box">扫描当前浏览器中所有已打开的亚马逊商品页面，自动提取标题和五点描述。</div>
-      <button class="btn-primary" id="btn-scan">
-        <div class="spinner" id="spinner-scan"></div>
-        <span id="scan-label">🔍 扫描已开标签页</span>
-      </button>
+      <div class="info-box">扫描 Amazon 商品页获取标题和五点描述。仅提取 ASIN 时直接读取标签页网址，自动去重，包含休眠页。</div>
+      <div class="extract-actions">
+        <button class="btn-primary" id="btn-scan">
+          <div class="spinner" id="spinner-scan"></div>
+          <span id="scan-label">🔍 扫描已开标签页</span>
+        </button>
+        <button class="btn-primary asin-action" id="btn-scan-asin">仅提取 ASIN</button>
+      </div>
     </div>
     <div class="progress-wrap" id="progress-scan">
       <div class="progress-text" id="progress-text-scan">正在提取...</div>
@@ -272,13 +297,19 @@
   <!-- ── URL Panel ── -->
   <div class="panel" id="panel-url">
     <div class="pad">
-      <div class="url-label">每行一个链接（支持所有亚马逊站点）</div>
+      <div class="input-options">
+        <label for="url-input">链接和 ASIN 可混填，换行、空格或逗号分隔</label>
+        <label>纯 ASIN 站点 <select class="format-select" id="asin-site"><option>amazon.com</option></select></label>
+      </div>
       <textarea class="url-textarea" id="url-input"
-        placeholder="https://www.amazon.de/dp/XXXXXXXXXX&#10;https://www.amazon.com/dp/XXXXXXXXXX"></textarea>
-      <button class="btn-primary" id="btn-extract-url">
-        <div class="spinner" id="spinner-url"></div>
-        <span id="url-label">⚡ 开始提取</span>
-      </button>
+        placeholder="B0HJW7P99J, B0G3WSZCZT&#10;https://www.amazon.de/dp/B0G3WSZCZT"></textarea>
+      <div class="extract-actions">
+        <button class="btn-primary" id="btn-extract-url">
+          <div class="spinner" id="spinner-url"></div>
+          <span id="url-label">⚡ 开始提取</span>
+        </button>
+        <button class="btn-primary asin-action" id="btn-url-asin" title="直接从输入提取并去重，不打开商品页">仅提取 ASIN</button>
+      </div>
     </div>
     <div class="progress-wrap" id="progress-url">
       <div class="progress-text" id="progress-text-url">正在提取 0/0...</div>
@@ -292,19 +323,28 @@
     <div class="img-panel-body">
 
       <div class="img-scan-area">
-        <div class="img-info">
-          提取<b>当前活动标签页</b>的商品图片。请先切换到目标亚马逊商品页面，再点击提取。
+        <div class="input-options">
+          <label for="img-input">Amazon / 1688 商品链接或 ASIN，可批量输入</label>
+          <label>纯 ASIN 站点 <select class="format-select" id="img-site"><option>amazon.com</option></select></label>
         </div>
-        <button class="btn-primary" id="btn-scan-images" style="background:#3498db;">
-          <div class="spinner spinner-blue" id="spinner-img"></div>
-          <span id="img-label">🖼 提取当前页面图片</span>
-        </button>
+        <textarea class="url-textarea" id="img-input" rows="2" spellcheck="false"
+          placeholder="B0G3WSZCZT&#10;https://detail.1688.com/offer/1095639201035.html"></textarea>
+        <div class="extract-actions">
+          <button class="btn-primary" id="btn-scan-images">
+            <div class="spinner spinner-blue" id="spinner-img"></div>
+            <span id="img-label">提取当前页</span>
+          </button>
+          <button class="btn-primary" id="btn-input-images">按链接 / ASIN 提取</button>
+        </div>
+        <div id="img-status" role="status"></div>
+        <select class="format-select" id="img-product" aria-label="切换商品图片" hidden></select>
       </div>
 
       <!-- Sub-tabs: 主图副图 / A+ -->
       <div class="sub-tabs">
-        <button class="sub-tab active" data-sub="main">主图 / 副图 <span id="main-count" style="font-size:10px;color:var(--muted);"></span></button>
-        <button class="sub-tab" data-sub="aplus">A+ 图片 <span id="aplus-count" style="font-size:10px;color:var(--muted);"></span></button>
+        <button class="sub-tab active" data-sub="main"><span id="main-name">主图 / 副图</span> <span id="main-count" style="font-size:10px;color:var(--muted);"></span></button>
+        <button class="sub-tab" data-sub="aplus"><span id="aplus-name">A+ / 详情图</span> <span id="aplus-count" style="font-size:10px;color:var(--muted);"></span></button>
+        <button class="sub-tab" data-sub="video">视频 <span id="video-count"></span></button>
       </div>
 
       <!-- Main images section -->
@@ -312,7 +352,7 @@
         <div class="img-grid-wrap" id="grid-main-wrap">
           <div class="img-empty" id="empty-main">
             <div class="img-empty-icon">🖼</div>
-            <div>点击上方按钮提取图片</div>
+            <div id="main-hint">点击上方按钮提取图片</div>
           </div>
           <div class="img-section-label" id="main-label" style="display:none;">
             <span id="main-label-text"></span>
@@ -330,7 +370,7 @@
         <div class="img-grid-wrap" id="grid-aplus-wrap">
           <div class="img-empty" id="empty-aplus">
             <div class="img-empty-icon">✨</div>
-            <div>点击上方按钮提取A+图片</div>
+            <div id="aplus-hint">点击上方按钮提取图片</div>
           </div>
           <div class="img-section-label" id="aplus-label" style="display:none;">
             <span id="aplus-label-text"></span>
@@ -340,6 +380,12 @@
             </div>
           </div>
           <div class="img-grid" id="grid-aplus"></div>
+        </div>
+      </div>
+
+      <div class="img-section" id="section-video">
+        <div class="img-grid-wrap" id="video-list">
+          <div class="img-empty">提取后可查看 Amazon 主图、A+ 和评论视频</div>
         </div>
       </div>
 
@@ -400,6 +446,7 @@
     <option value="title_highlights">标题 + 亮点</option>
     <option value="simple">精简版（名称+亮点+五点）</option>
     <option value="title_only">仅 Item Name</option>
+    <option value="asin_only">仅 ASIN（去重，每行一个）</option>
     <option value="highlights_only">仅 Item Highlights</option>
     <option value="bullets_only">仅五点描述</option>
     <option value="json">JSON格式</option>
@@ -432,6 +479,7 @@
   </button>
 </div>
 
+<script src="hls.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>

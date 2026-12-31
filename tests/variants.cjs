@@ -204,3 +204,85 @@ test('wrapped initial gallery requires both the live ASIN and rendered main imag
   assert.deepEqual(read('B000000001','stale'), [base+'main.jpg']);
   w.close();
 });
+
+test('B0G3WSZCZT secondary selection keeps all eight originals, including the folded photo', t => {
+  const base = 'https://m.media-amazon.com/images/I/';
+  const asin = 'B0G3WSZCZT';
+  const ids = ['61sWc4y10XL', '71oaugfARfL', '71q82nKIGsL', '71zPhjBeHTL',
+    '71L2EQ6tI0L', '71lZqQEjrnL', '81VCRKZTqcL', '719LWT3tG0L'];
+  const items = ids.map((id, i) => ({
+    variant: i ? 'PT0' + i : 'MAIN', hiRes: base + id + '._AC_SL1254_.jpg',
+    large: base + 'small' + i + '._AC_.jpg', thumb: base + 'small' + i + '._AC_US100_.jpg'
+  }));
+  const wrapped = "'colorImages': { 'initial': A.$.parseJSON('" + JSON.stringify(items) + "') }, 'asin' : '" + asin + "'";
+  const swatch = JSON.stringify({colorImages: {Yellow: [items[0]]}, colorToAsin: {Yellow: {asin}}});
+  const {window:w} = new JSDOM(`
+    <div id="twister"></div><input id="ASIN" value="${asin}">
+    <div id="imageBlock">
+      <ul>
+        <li class="image item variant-MAIN" style="display:none"><img id="landingImage" src="${items[0].hiRes}"></li>
+        <li class="image item variant-PT03 selected"><img data-a-image-name="mbAltImage" src="${base}${ids[3]}._AC_SX679_.jpg"></li>
+      </ul>
+      <ul>${items.slice(0, 7).map(item => '<li class="imageThumbnail"><img src="'+item.thumb+'"></li>').join('')}</ul>
+    </div>
+    <script>${swatch}</script><script id="gallery">${wrapped}</script>`,
+    {url: 'https://www.amazon.com/dp/' + asin, runScripts: 'outside-only'});
+  t.after(() => w.close());
+  w.__amazonExtractMode = 'images';
+  const read = () => [...w.eval(fs.readFileSync('content.js', 'utf8')).mainImages];
+  const expected = ids.map(id => base + id + '.jpg');
+  assert.deepEqual(read(), expected);
+  const script = w.document.querySelector('#gallery');
+  script.textContent = JSON.stringify({asin, colorImages: {initial: items}});
+  assert.deepEqual(read(), expected);
+  script.textContent = wrapped.replace(asin, 'B0GSR5HM34');
+  assert.deepEqual(read(), expected.slice(0, 1));
+  script.textContent = wrapped;
+  const selected = w.document.querySelector('.selected img');
+  selected.src = items[2].hiRes; // Same ASIN, but the slot and photo disagree.
+  assert.deepEqual(read(), expected.slice(0, 1));
+  selected.src = items[3].hiRes;
+  selected.parentElement.dataset.asin = 'B0GSR5HM34';
+  assert.deepEqual(read(), expected.slice(0, 1));
+});
+
+test('B0HNV9R6VG video selection retains eight originals, excluding the poster and stale variants', t => {
+  const asin = 'B0HNV9R6VG';
+  const base = 'https://m.media-amazon.com/images/I/';
+  const ids = ['71sazerk8xL','91kihEO7TeL','81tCrSzwAHL','81G9Sd3rrLL',
+    '81XDBDkdCxL','91Nkek4yyPL','9198vZ+JKjL','91f3q4fL9QL'];
+  const small = ['41oc5-66uiL','51YizMoKjKL','51cuYmtcsUL','51xq5EwP3cL',
+    '51sTwFuqilL','51WdibipKDL','51Dq72RG7-L','51cTdmHNIXL'];
+  const items = ids.map((id, i) => ({
+    variant: i ? 'PT0' + i : 'MAIN', hiRes: base + id + '._AC_SL1500_.jpg',
+    thumb: base + small[i] + '._AC_US100_.jpg'
+  }));
+  const wrapped = "'colorImages':{'initial':A.$.parseJSON('" + JSON.stringify(items) + "')},'asin':'" + asin + "'";
+  const swatch = JSON.stringify({colorImages:{Yellow:[items[0]]},colorToAsin:{Yellow:{asin}}});
+  const {window:w} = new JSDOM(`
+    <div id="twister"></div><input id="ASIN" value="${asin}">
+    <div id="imageBlock">
+      <ul id="main-image-container">
+        <li class="image variant-MAIN" hidden><img id="landingImage" src="${items[0].hiRes}"></li>
+        <li class="item vid-slide-height selected"><img src="${base}poster.jpg"></li>
+      </ul>
+      <ul id="altImages">
+        ${items.slice(0,6).map(i=>'<li class="item imageThumbnail variant-'+i.variant+'"><img src="'+i.thumb+'"></li>').join('')}
+        <li class="item videoThumbnail" data-asin="${asin}"><span class="a-button-selected"><img src="${base}poster.jpg"></span></li>
+      </ul>
+    </div>
+    <script>${swatch}</script><script id="gallery">${wrapped}</script>`,
+    {url:'https://www.amazon.com/dp/'+asin,runScripts:'outside-only'});
+  t.after(() => w.close());
+  w.__amazonExtractMode = 'images';
+  const read = () => [...w.eval(fs.readFileSync('content.js','utf8')).mainImages];
+  const expected = ids.map(id => base + id + '.jpg');
+  const script = w.document.querySelector('#gallery');
+  assert.deepEqual(read(), expected);
+  script.textContent = wrapped.replace(asin, 'B0HNVHJGSZ');
+  assert.deepEqual(read(), expected.slice(0,1));
+  script.textContent = JSON.stringify({asin,colorImages:{initial:items}});
+  assert.deepEqual(read(), expected);
+  w.document.querySelector('.variant-PT03 img').src = base+'stale.jpg';
+  assert.deepEqual(read(), expected.slice(0,1));
+});
